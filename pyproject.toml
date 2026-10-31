@@ -1,0 +1,17 @@
+# Tool configuration only (the project is run with `python -m orbitra.agent.<module>`).
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+extend-exclude = [".venv", "traces"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "S"]   # S = bandit security rules
+ignore = ["S101", "E501", "E741", "B905"]   # assert in tests; long lines in prompts; style nits in session-4 code
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S"]
