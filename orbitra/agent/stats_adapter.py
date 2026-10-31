@@ -54,11 +54,14 @@ def _reference_mttr_by_service(incidents: list[dict]) -> dict[str, float]:
     """Mean time to resolve, in minutes, per service. Open incidents are excluded;
     a service with no resolved incident is absent."""
     durations: dict[str, list[float]] = {}
+    now = datetime.now(timezone.utc)
     for record in incidents:
         opened, resolved = _first(record, _OPENED_KEYS), _first(record, _RESOLVED_KEYS)
-        if not opened or not resolved:
+        if not opened:
             continue
-        minutes = (_parse(resolved) - _parse(opened)).total_seconds() / 60
+        # Ops request: an incident still open is still hurting us, count it until now.
+        end = _parse(resolved) if resolved else now
+        minutes = (end - _parse(opened)).total_seconds() / 60
         durations.setdefault(str(record.get("service", "unknown")).lower(), []).append(minutes)
     return {service: round(sum(v) / len(v), 1) for service, v in sorted(durations.items())}
 
