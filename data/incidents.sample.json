@@ -1,0 +1,77 @@
+{
+  "_note": "SAMPLE data for session 4 only. If your project has data/incidents.json from session 1, it is used instead.",
+  "incidents": [
+    {
+      "id": "INC-2041",
+      "service": "payments",
+      "priority": "P1",
+      "opened_at": "2026-09-03T02:10:00Z",
+      "resolved_at": "2026-09-03T07:40:00Z",
+      "status": "resolved"
+    },
+    {
+      "id": "INC-2047",
+      "service": "payments",
+      "priority": "P2",
+      "opened_at": "2026-09-09T14:00:00Z",
+      "resolved_at": "2026-09-09T22:40:00Z",
+      "status": "resolved"
+    },
+    {
+      "id": "INC-2055",
+      "service": "payments",
+      "priority": "P1",
+      "opened_at": "2026-09-18T21:30:00Z",
+      "resolved_at": "2026-09-19T07:14:00Z",
+      "status": "resolved"
+    },
+    {
+      "id": "INC-2061",
+      "service": "payments",
+      "priority": "P3",
+      "opened_at": "2026-09-28T08:15:00Z",
+      "resolved_at": null,
+      "status": "open"
+    },
+    {
+      "id": "INC-2043",
+      "service": "checkout",
+      "priority": "P2",
+      "opened_at": "2026-09-05T10:00:00Z",
+      "resolved_at": "2026-09-05T10:45:00Z",
+      "status": "resolved"
+    },
+    {
+      "id": "INC-2050",
+      "service": "checkout",
+      "priority": "P3",
+      "opened_at": "2026-09-14T16:20:00Z",
+      "resolved_at": "2026-09-14T17:35:00Z",
+      "status": "resolved"
+    },
+    {
+      "id": "INC-2048",
+      "service": "search",
+      "priority": "P2",
+      "opened_at": "2026-09-11T09:05:00Z",
+      "resolved_at": "2026-09-11T11:05:00Z",
+      "status": "resolved"
+    },
+    {
+      "id": "INC-2052",
+      "service": "identity",
+      "priority": "P2",
+      "opened_at": "2026-09-16T11:40:00Z",
+      "resolved_at": "2026-09-16T12:10:00Z",
+      "status": "resolved"
+    },
+    {
+      "id": "INC-2059",
+      "service": "notifications",
+      "priority": "P3",
+      "opened_at": "2026-09-25T19:00:00Z",
+      "resolved_at": null,
+      "status": "open"
+    }
+  ]
+}

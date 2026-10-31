@@ -1,0 +1,5 @@
+# Tested with openai-agents 0.22.3 / openai 3.19 / FastAPI (October 2026), Python >= 3.10
+openai-agents>=0.22,<0.23   # brings openai
+python-dotenv>=1.0
+fastapi>=0.115        # bonus: POST /ask
+uvicorn>=0.30
