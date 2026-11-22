@@ -5,19 +5,21 @@ from __future__ import annotations
 from orbitra.agent import stats_adapter, tools
 
 
-def test_list_documents_lists_the_eight_docs():
+def test_list_documents_lists_the_whole_corpus():
+    # Session 6: the 8 documents of session 4 + 10 new ones (runbooks, catalog, glossary...)
     listing = tools.list_documents()
-    assert len(listing.splitlines()) == 8
-    assert "slo-catalog.md" in listing
+    assert len(listing.splitlines()) == 18
+    assert "slo-catalog.md" in listing and "runbook-database.md" in listing
 
 
 def test_search_files_finds_an_exact_error_code():
-    hits = tools.search_files("ORB-4031")
-    assert hits.startswith("runbook-payments-api.md:")
+    hits = tools.search_files("ORB-9001")
+    assert hits.startswith("runbook-database.md:")
 
 
 def test_search_files_is_case_insensitive():
-    assert tools.search_files("orb-4031").split(":")[0] == "runbook-payments-api.md"
+    files = {line.split(":")[0] for line in tools.search_files("orb-4031").splitlines()}
+    assert "runbook-payments-api.md" in files  # also cited by runbook-checkout.md since session 6
 
 
 def test_search_files_rejects_an_empty_query():

@@ -52,7 +52,8 @@ Tools and when to use them:
 How you work:
 - Always ground your answer in the knowledge base or in incident_stats. Never answer from memory.
 - If the answer spans several documents or needs both data and policy, keep going until you have all the pieces.
-- If the sources do not contain the answer, say so clearly. Never invent facts.
+- If the sources do not contain the answer, start your answer with exactly this sentence:
+  "Not found in the knowledge base." Then say what you searched. Never invent facts.
 - If the question is ambiguous, give the possible interpretations briefly.
 
 Answer format: short and actionable, in the language of the question, with sources at the end
@@ -160,12 +161,19 @@ def print_trace(result) -> None:
 
 
 async def ask(agent: Agent, question: str | list, max_turns: int = MAX_TURNS):
-    """Run the agent once. Returns the RunResult, or None if the guardrail fired."""
-    try:
-        return await Runner.run(agent, question, max_turns=max_turns)
-    except MaxTurnsExceeded:
-        trace("warning", f"Stopped after {max_turns} turns without a final answer.")
-        return None
+    """Run the agent once. Returns the RunResult, or None if the guardrail fired.
+
+    Session 6: every run is observed; with TELEMETRY=elasticsearch its trace document goes
+    to the team's data stream (orbitra/search/telemetry.py). Off by default.
+    """
+    from orbitra.search.telemetry import observed
+
+    with observed(question) as obs:
+        try:
+            obs.result = await Runner.run(agent, question, max_turns=max_turns)
+        except MaxTurnsExceeded:
+            trace("warning", f"Stopped after {max_turns} turns without a final answer.")
+        return obs.result
 
 
 async def run_once(question: str) -> None:

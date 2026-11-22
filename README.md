@@ -7,7 +7,8 @@ engineering docs (`docs/`) and the incident data, with its sources. One brick pe
 |---|---|---|
 | 1 · Legacy rescue | `incident_stats.py`, tested, with `mttr_by_service()` | `orbitra/incident_stats.py` (yours) |
 | 4 · Agentic systems | The agent: tools, RAG, evaluation, `POST /ask` | `orbitra/agent/` · guide: `labs/session4.md` |
-| **5 · AI-assisted development** | **Production-ready API, team workflow (skills, MCP), not-found measure** | **`LAB.md`** |
+| 5 · AI-assisted development | Production-ready API, team workflow (skills, MCP), not-found measure | guide: `labs/session5.md` |
+| **6 · RAG in production** | **Elasticsearch behind `retrieve()`: hybrid search, rerank, not-found gate, traces, cost** | **`orbitra/search/` · guide: the shared lab page (outside the repo)** |
 
 ## Quick start
 
@@ -25,10 +26,11 @@ All commands run from the project root, with `python -m orbitra.agent.<module>`.
 ## Layout
 
 ```
-docs/            knowledge base: 8 Orbitra documents (everything here is indexed by the agent)
+docs/            knowledge base: 18 Orbitra documents (everything here is indexed by the agent)
 data/            incident data (sample)
 eval/            evaluation questions
 orbitra/agent/   the agent, its tools and its API
+orbitra/search/  production retrieval with Elasticsearch (session 6)
 tests/           offline test suite (pytest)
 specs/           feature specs (session 5)
 sessions/        exported Claude Code sessions (session 5 evidence)
