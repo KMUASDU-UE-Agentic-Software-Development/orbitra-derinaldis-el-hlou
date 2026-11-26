@@ -85,7 +85,12 @@ def bulk_index(es, actions) -> int:
     from elasticsearch import helpers
 
     # a bulk request can succeed while rejecting some documents: collect them and fail loudly
-    ok, errors = helpers.bulk(es, actions, chunk_size=500, raise_on_error=False, raise_on_exception=True)
+    # small requests and a longer timeout: 1536-dim vectors make each document heavy on a slow link
+    ok, errors = helpers.bulk(
+        es.options(request_timeout=60), actions,
+        chunk_size=50, max_chunk_bytes=1_000_000,
+        raise_on_error=False, raise_on_exception=True,
+    )
     if errors:
         raise IngestError(f"{len(errors)} document(s) rejected, first: {errors[0]}")
     return ok
