@@ -1,72 +1,109 @@
 """
-api.py — The agent over HTTP (FastAPI).
-
-Session 4 (bonus): POST /ask works on a developer laptop.
-Session 5 (module A): make it production-ready, WITH Claude Code. The TODO 5.x below are
-the minimum the spec must cover; write the spec with /spec, then let Claude implement it.
+api.py — The agent over HTTP (FastAPI). Spec: specs/production-api.md
 
     POST /ask   {"question": "..."}  ->  answer + tool calls + usage
-    GET  /health
+    GET  /health                     ->  {"status": "ok", "version": API_VERSION}
+
+Status codes of POST /ask:
+    200 answer · 422 invalid question (no model call) · 504 agent hit max_turns
+    502 model provider failure · 500 anything else (details in the server log only)
 
 Run (from the project root):
     uvicorn orbitra.agent.api:app --reload
     then open http://127.0.0.1:8000/docs
 
+Tests build their own app with a fake agent:
+    app = create_app(ask_fn=my_fake)      # async (question: str) -> result | None
+
 Already have a FastAPI app in your copilot? Do not start a second one:
     from orbitra.agent.api import router as agent_router
-    app.include_router(agent_router)
+    app.include_router(agent_router)      # uses default_ask
 """
 
 from __future__ import annotations
 
-from fastapi import APIRouter, FastAPI, HTTPException
-from pydantic import BaseModel, Field
+import logging
+from dataclasses import dataclass
+from typing import Annotated
+
+import openai
+from fastapi import APIRouter, FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field, StringConstraints
 
 from .step2_agents_sdk import ask, build_agent, extract_tool_calls
 
+API_VERSION = "1.1"  # 1.1: 422 on blank questions, 502 provider errors, generic 500
 MAX_OUTPUT_CHARS = 500  # keep responses compact: a client does not need whole documents
 
+logger = logging.getLogger(__name__)
+
+
 # ---------------------------------------------------------------------------
-# Session 5 · Module A — production readiness. The minimum your spec must cover:
-#
-# TODO 5.1 Validation: a blank or whitespace-only question is a 422, like a too short or
-#          too long one. Never let an invalid request reach the model (it costs tokens).
-# TODO 5.2 Errors never leak: any unexpected exception returns
-#          500 {"detail": "Internal error"}, the details go to the server log only.
-# TODO 5.3 Provider errors (Azure/Groq down, 429, bad key) return 502 with a clear
-#          message, distinct from 504 (the agent hit max_turns). Implement default_ask().
-# TODO 5.4 App factory: create_app(ask_fn=None) so tests inject a fake agent and never
-#          call a real model. The module-level `app` must come from create_app().
-# TODO 5.5 GET /health returns the API version and never calls the model.
-# TODO 5.6 Tests in tests/test_api.py with FastAPI's TestClient and a fake ask_fn:
-#          200, every 422 case, 502, 504, 500 without leak, /health. No network.
+# Agent call: the only place that touches the real agent
 # ---------------------------------------------------------------------------
 
 
 class UpstreamError(Exception):
-    """The model provider failed (network error, 5xx, 429, authentication)."""
+    """The model provider failed. `kind` is safe to show to clients (no raw provider text)."""
+
+    def __init__(self, kind: str):
+        super().__init__(kind)
+        self.kind = kind
 
 
-async def default_ask(question: str):
-    """Run the real agent on one question (used outside tests).
+def _provider_error_kind(exc: openai.APIError) -> str:
+    if isinstance(exc, openai.RateLimitError):
+        return "rate limited"
+    if isinstance(exc, (openai.AuthenticationError, openai.PermissionDeniedError)):
+        return "authentication failed"
+    if isinstance(exc, openai.APIConnectionError):  # includes APITimeoutError
+        return "unreachable"
+    return "error"
 
-    Must return an object with answer, tool_calls, model_calls, input_tokens and
-    output_tokens, or None when the max_turns guardrail fired, and raise UpstreamError
-    when the provider fails.
+
+@dataclass
+class AskResult:
+    answer: str
+    tool_calls: list[dict]
+    model_calls: int
+    input_tokens: int
+    output_tokens: int
+
+
+async def default_ask(question: str) -> AskResult | None:
+    """Run the real agent on one question. None when max_turns fired; UpstreamError on provider failure.
+
+    The agent is built per request, not at import, so the app starts (and /health, /docs work)
+    even without a .env. A missing configuration raises RuntimeError -> 500, not 502.
     """
-    raise NotImplementedError("TODO 5.3: run the agent and translate provider errors into UpstreamError")
+    agent = build_agent()
+    try:
+        result = await ask(agent, question)
+    except openai.APIError as exc:
+        raise UpstreamError(_provider_error_kind(exc)) from exc
+    if result is None:
+        return None
+    usage = result.context_wrapper.usage
+    return AskResult(
+        answer=str(result.final_output),
+        tool_calls=extract_tool_calls(result),
+        model_calls=usage.requests,
+        input_tokens=usage.input_tokens,
+        output_tokens=usage.output_tokens,
+    )
 
 
-def create_app(ask_fn=None) -> FastAPI:
-    """Build the FastAPI application. ask_fn defaults to default_ask."""
-    raise NotImplementedError("TODO 5.4: app factory with an injectable ask_fn")
-
-
-# --------------------------- session-4 version below ---------------------------
+# ---------------------------------------------------------------------------
+# HTTP models and routes
+# ---------------------------------------------------------------------------
 
 
 class AskRequest(BaseModel):
-    question: str = Field(min_length=3, max_length=2000, examples=["What is the MTTR of the Payments API?"])
+    # Stripped BEFORE the length checks: "   " or "  ab  " is a 422 and never reaches the model.
+    question: Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, max_length=2000)] = Field(
+        examples=["What is the MTTR of the Payments API?"]
+    )
 
 
 class ToolCall(BaseModel):
@@ -86,37 +123,49 @@ class AskResponse(BaseModel):
 router = APIRouter()
 
 
-def get_agent():
-    """Build the agent per request, not at import: the app must start even if .env
-    is not filled in yet, so /health and /docs still work. Building is cheap (no
-    network call); the model is only called inside the run."""
-    return build_agent()
-
-
 @router.get("/health")
 async def health() -> dict:
-    return {"status": "ok"}
+    return {"status": "ok", "version": API_VERSION}
 
 
 @router.post("/ask", response_model=AskResponse)
-async def ask_endpoint(request: AskRequest) -> AskResponse:
-    result = await ask(get_agent(), request.question)
+async def ask_endpoint(body: AskRequest, request: Request) -> AskResponse:
+    ask_fn = getattr(request.app.state, "ask_fn", default_ask)
+    try:
+        result = await ask_fn(body.question)
+    except UpstreamError as exc:
+        # Never log the question (it may hold sensitive incident details), only the stack trace.
+        logger.exception("Model provider error (%s)", exc.kind)
+        raise HTTPException(status_code=502, detail=f"Model provider error: {exc.kind}") from None
     if result is None:
         # The max_turns guardrail fired: say so explicitly, never return a half answer.
         raise HTTPException(status_code=504, detail="The agent did not finish within its turn limit.")
-    usage = result.context_wrapper.usage
     calls = [
         ToolCall(tool=c["tool"], arguments=c["arguments"], output=(c["output"] or "")[:MAX_OUTPUT_CHARS])
-        for c in extract_tool_calls(result)
+        for c in result.tool_calls
     ]
     return AskResponse(
-        answer=str(result.final_output),
+        answer=result.answer,
         tool_calls=calls,
-        model_calls=usage.requests,
-        input_tokens=usage.input_tokens,
-        output_tokens=usage.output_tokens,
+        model_calls=result.model_calls,
+        input_tokens=result.input_tokens,
+        output_tokens=result.output_tokens,
     )
 
 
-app = FastAPI(title="Orbitra Ops Copilot — agent", version="1.0")  # TODO 5.4: app = create_app()
-app.include_router(router)
+async def _internal_error(request: Request, exc: Exception) -> JSONResponse:
+    # Path only: never the body, headers or exception text in the response.
+    logger.exception("Unhandled error on %s %s", request.method, request.url.path, exc_info=exc)
+    return JSONResponse(status_code=500, content={"detail": "Internal error"})
+
+
+def create_app(ask_fn=None) -> FastAPI:
+    """Build a new, independent app. ask_fn: async (question: str) -> result | None, default default_ask."""
+    app = FastAPI(title="Orbitra Ops Copilot — agent", version=API_VERSION)
+    app.state.ask_fn = ask_fn or default_ask
+    app.include_router(router)
+    app.add_exception_handler(Exception, _internal_error)
+    return app
+
+
+app = create_app()
