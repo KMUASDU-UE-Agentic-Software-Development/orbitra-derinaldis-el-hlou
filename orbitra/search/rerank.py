@@ -22,11 +22,13 @@ class CrossEncoderReranker:
     def rerank(self, question: str, hits: list[dict], top_n: int) -> list[dict]:
         if not hits:
             return []
-        # TODO 4.1: score every (question, candidate) pair, keep the best top_n
-        # Score every (question, candidate) pair with the cross-encoder, judging the section
-        # title and the text. Return NEW dicts, best first (top_n), with the rerank score in
-        # score and scores["rerank"].
-        raise NotImplementedError("TODO 4.1")
+        documents = [f"{h['section']}\n{h['text']}" for h in hits]
+        scores = [float(s) for s in self._encoder.rerank(question, documents)]
+        out = [
+            {**h, "score": s, "scores": {**h.get("scores", {}), "rerank": s}}
+            for h, s in zip(hits, scores, strict=True)
+        ]
+        return sorted(out, key=lambda h: h["score"], reverse=True)[:top_n]
 
 
 class FakeReranker:

@@ -6,7 +6,7 @@ by search() and by _msearch.
 
 from __future__ import annotations
 
-from collections import defaultdict  # noqa: F401 - used in TODO 3.2
+from collections import defaultdict
 
 # Never send the vectors back: 1536 floats per hit is pure network and JSON cost.
 SOURCE_FIELDS = ["chunk_id", "source", "section", "text"]
@@ -26,10 +26,15 @@ def bm25_query(question: str, size: int) -> dict:
 
 
 def knn_query(vector: list[float], k: int, num_candidates: int, filter: dict | None = None) -> dict:
-    # TODO 3.1: the approximate kNN request body
-    # An approximate kNN request on the embedding field, returning k hits and SOURCE_FIELDS only.
-    # An optional filter must restrict the search WITHOUT returning fewer than k hits.
-    raise NotImplementedError("TODO 3.1")
+    """Approximate kNN request body on `embedding`: k hits, SOURCE_FIELDS only.
+
+    The filter goes INSIDE the knn clause (a pre-filter applied during the HNSW search), so it
+    still returns k hits; a top-level post-filter would drop hits after the k were chosen.
+    """
+    knn: dict = {"field": "embedding", "query_vector": vector, "k": k, "num_candidates": num_candidates}
+    if filter:
+        knn["filter"] = filter
+    return {"size": k, "knn": knn, "_source": SOURCE_FIELDS}
 
 
 def rrf_fuse(ranked: dict[str, list[dict]], k: int = 60) -> list[dict]:
@@ -39,11 +44,24 @@ def rrf_fuse(ranked: dict[str, list[dict]], k: int = 60) -> list[dict]:
     with at least chunk_id and score. Ranks only: a BM25 score (unbounded) and a cosine score
     (0..1) cannot be added, their ranks can.
     """
-    # TODO 3.2: implement RRF
-    # Reciprocal Rank Fusion (see the docstring). One entry per chunk, keeping each retriever's
-    # raw score in hit["scores"]; the fused score in hit["score"] and hit["scores"]["rrf"].
-    # Deterministic order. The input dicts must not change.
-    raise NotImplementedError("TODO 3.2")
+    totals: defaultdict[str, float] = defaultdict(float)
+    merged: dict[str, dict] = {}
+    for hits in ranked.values():
+        for rank, h in enumerate(hits, start=1):
+            cid = h["chunk_id"]
+            totals[cid] += 1.0 / (k + rank)
+            if cid not in merged:  # copies only: the input dicts never change
+                merged[cid] = {**h, "scores": dict(h.get("scores", {}))}
+            else:
+                merged[cid]["scores"].update(h.get("scores", {}))
+    fused = []
+    for cid, hit in merged.items():
+        score = round(totals[cid], 6)
+        hit["score"] = score
+        hit["scores"]["rrf"] = score
+        fused.append(hit)
+    # Ties broken by chunk_id: same input, same order.
+    return sorted(fused, key=lambda h: (-h["score"], h["chunk_id"]))
 
 
 def hits_from_response(response: dict, name: str) -> list[dict]:

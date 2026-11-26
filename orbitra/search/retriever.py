@@ -13,7 +13,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from functools import lru_cache
 
-from .queries import bm25_query, hits_from_response, knn_query, rrf_fuse  # noqa: F401 - rrf_fuse: TODO 3.3
+from .queries import bm25_query, hits_from_response, knn_query, rrf_fuse
 from .settings import Settings, load_settings
 from .tracing import SearchRecord, new_record
 
@@ -25,12 +25,15 @@ def gate(hits: list[dict], threshold: float) -> tuple[bool, float | None]:
     cosine score of the kNN retriever. A BM25 score has no absolute meaning (it grows with the
     number of query terms): with BM25 alone the gate stays open.
     """
-    # TODO 4.2: implement the gate
-    # Return (open, score). The score must be a calibrated one: the reranker's if the hits
-    # have been reranked, else the vectors' similarity. No calibrated score: the gate cannot
-    # judge and must not block. No hits: closed.
-    # YOUR DECISION (lab 4): the threshold, chosen with --calibrate, and which error you avoid.
-    raise NotImplementedError("TODO 4.2")
+    # YOUR DECISION (lab 4): the threshold value (GATE_THRESHOLD), chosen with --calibrate.
+    if not hits:
+        return False, None
+    for name in ("rerank", "vector"):  # calibrated scores only, rerank first; never bm25 / rrf
+        values = [h["scores"][name] for h in hits if name in h.get("scores", {})]
+        if values:
+            score = max(values)
+            return score >= threshold, score
+    return True, None  # BM25 alone: the gate cannot judge, so it does not block
 
 
 class Retriever:
@@ -76,11 +79,19 @@ class Retriever:
             return self._search(bm25_query(question, size), record, "es.bm25", "bm25")
         if mode == "vector":
             return self._search(knn_query(vector, size, self.s.num_candidates), record, "es.knn", "vector")
-        # TODO 3.3: hybrid = BM25 and kNN in ONE _msearch round trip, then RRF
-        # Both searches (BM25, kNN) in ONE round trip to the cluster, each timed in the record
-        # (spans "es.msearch" and "fusion"), then fused with RRF (k from the settings).
-        # An error in one of the two searches must not go unnoticed.
-        raise NotImplementedError("TODO 3.3")
+        # hybrid: BM25 and kNN in ONE _msearch round trip, then RRF
+        searches = [
+            {"index": self.s.alias}, bm25_query(question, size),
+            {"index": self.s.alias}, knn_query(vector, size, self.s.num_candidates),
+        ]
+        with record.span("es.msearch"):
+            response = self.es.msearch(searches=searches)
+        bm25_resp, knn_resp = response["responses"]
+        # hits_from_response raises if one of the two searches failed inside the _msearch.
+        ranked = {"bm25": hits_from_response(bm25_resp, "bm25"), "vector": hits_from_response(knn_resp, "vector")}
+        with record.span("fusion"):
+            fused = rrf_fuse(ranked, k=self.s.rrf_k)
+        return fused[:size]
 
     def retrieve(self, question: str, k: int = 3) -> list[dict]:
         record = new_record(question, self.s.mode)
