@@ -3,3 +3,5 @@ openai-agents>=0.22,<0.23   # brings openai
 python-dotenv>=1.0
 fastapi>=0.115        # bonus: POST /ask
 uvicorn>=0.30
+elasticsearch>=9,<10  # session 6: pin the minor to the lab cluster's if the cluster is older
+fastembed>=0.5        # session 6: local cross-encoder reranker and offline embedding fallback

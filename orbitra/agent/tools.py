@@ -15,10 +15,12 @@ Design rules applied here (see slides "Designing a good tool"):
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 
-DOCS_DIR = (Path(__file__).resolve().parents[2] / "docs").resolve()
+# Session 6: DOCS_DIR lets a team point the agent at its own corpus (default: docs/).
+DOCS_DIR = (Path(__file__).resolve().parents[2] / os.getenv("DOCS_DIR", "docs")).resolve()
 MAX_FILE_CHARS = 8000
 MAX_SEARCH_RESULTS = 20
 

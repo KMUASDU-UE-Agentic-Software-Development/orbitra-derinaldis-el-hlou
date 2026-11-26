@@ -6,3 +6,7 @@ traces/
 .ruff_cache/
 *.db
 .claude/settings.local.json
+credentials.csv
+students.csv
+certs/
+data/embeddings-cache.local.jsonl
