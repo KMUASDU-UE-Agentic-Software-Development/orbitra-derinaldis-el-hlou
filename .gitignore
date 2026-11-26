@@ -10,3 +10,4 @@ credentials.csv
 students.csv
 certs/
 data/embeddings-cache.local.jsonl
+data/embeddings-cache.jsonl
