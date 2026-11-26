@@ -21,10 +21,13 @@ class QuestionUsage:
 
 def cost_usd(usage: QuestionUsage, price_in: float, price_out: float, price_embed: float) -> float:
     """Prices are USD per 1M tokens."""
-    # TODO 5.1: the cost of one question, all turns included
-    # Prices are USD per 1M tokens. Every turn of the run counts, and the embeddings too.
-    # Rounded to 8 decimals: we sum thousands of them.
-    raise NotImplementedError("TODO 5.1")
+    # input/output tokens are already summed over every turn of the run by the SDK
+    total = (
+        usage.input_tokens * price_in
+        + usage.output_tokens * price_out
+        + usage.embed_tokens * price_embed
+    )
+    return round(total / 1_000_000, 8)
 
 
 def per_thousand(costs: list[float]) -> float:
