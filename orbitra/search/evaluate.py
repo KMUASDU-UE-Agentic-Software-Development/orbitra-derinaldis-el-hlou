@@ -49,7 +49,10 @@ def _retrieval_row(q: dict, mode: str, retriever: Retriever | None, threshold: f
             hits = retriever.candidates(q["question"], size, record)
             if mode == "hybrid_rerank" and retriever.reranker:
                 hits = retriever.reranker.rerank(q["question"], hits, DEPTH)
-            _, score = gate(hits[:3], threshold)
+            try:
+                _, score = gate(hits[:3], threshold)
+            except NotImplementedError:
+                score = None
         ms = (time.perf_counter() - start) * 1000
     return {
         "id": q["id"],
