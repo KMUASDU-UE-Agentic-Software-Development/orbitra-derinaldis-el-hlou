@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator
-from datetime import datetime, timezone  # noqa: F401 - used in TODO 1.2a
+from datetime import datetime, timezone
 
 from .chunking import Chunk
 
@@ -45,37 +45,58 @@ def build_mapping(dims: int | None, index_type: str = "int8_hnsw") -> dict:
         "embed_model": {"type": "keyword"},
         "ingested_at": {"type": "date"},
     }
-    # TODO 1.1: map the two fields the search needs
-    # props["text"]: the chunk text, searched as prose AND with error codes like ORB-9001 kept whole
-    #   (the analyzers are defined in analysis_settings: which goes where?).
-    # props["embedding"], only when dims is not None: the chunk vector, compared by cosine,
-    #   with index_type written explicitly (VECTOR_INDEX_TYPE, int8_hnsw by default: part 03
-    #   explains it). Never rely on the default index type: it changed between versions.
-    raise NotImplementedError("TODO 1.1")
+    # prose search on "text" (english), error codes such as ORB-9001 kept whole on "text.ids"
+    props["text"] = {
+        "type": "text",
+        "analyzer": "english",
+        "fields": {"ids": {"type": "text", "analyzer": "identifier"}},
+    }
+    if dims is not None:
+        props["embedding"] = {
+            "type": "dense_vector",
+            "dims": dims,
+            "index": True,
+            "similarity": "cosine",
+            "index_options": {"type": index_type},  # always explicit: the default changed between versions
+        }
     return {"dynamic": "strict", "properties": props}  # strict: an unknown field is an error
 
 
 def to_actions(index: str, chunks: list[Chunk], vectors: list[list[float]] | None, embed_model: str) -> Iterator[dict]:
-    # TODO 1.2a: one bulk action per chunk
-    # One bulk action per chunk, holding every field of the mapping and nothing else.
-    # Re-running the ingestion must overwrite a chunk, never duplicate it.
-    raise NotImplementedError("TODO 1.2a")
+    # "index" op + deterministic _id: re-running the ingestion overwrites a chunk, never duplicates it
+    ingested_at = datetime.now(timezone.utc).isoformat()
+    for i, chunk in enumerate(chunks):
+        source = {
+            "chunk_id": chunk.chunk_id,
+            "source": chunk.source,
+            "title": chunk.title,
+            "section": chunk.section,
+            "text": chunk.text,
+            "content_hash": chunk.content_hash,
+            "embed_model": embed_model,
+            "ingested_at": ingested_at,
+        }
+        if vectors is not None:
+            source["embedding"] = vectors[i]
+        yield {"_op_type": "index", "_index": index, "_id": chunk.chunk_id, "_source": source}
 
 
 def bulk_index(es, actions) -> int:
-    from elasticsearch import helpers  # noqa: F401 - used in TODO 1.2b
+    from elasticsearch import helpers
 
-    # TODO 1.2b: send the actions and fail loudly on partial errors
-    # Send the actions in batches. A bulk request can succeed while rejecting some documents:
-    # if any is rejected, raise IngestError (the alias must not move). Return the count indexed.
-    raise NotImplementedError("TODO 1.2b")
+    # a bulk request can succeed while rejecting some documents: collect them and fail loudly
+    ok, errors = helpers.bulk(es, actions, chunk_size=500, raise_on_error=False, raise_on_exception=True)
+    if errors:
+        raise IngestError(f"{len(errors)} document(s) rejected, first: {errors[0]}")
+    return ok
 
 
 def swap_alias(es, alias: str, new_index: str) -> None:
-    # TODO 1.3: move the alias to new_index in ONE update_aliases call
-    # After the call, `alias` points to new_index only. Readers must never see the alias
-    # missing or pointing to two indices, not even for a millisecond.
-    raise NotImplementedError("TODO 1.3")
+    # ONE update_aliases call: atomic, readers never see the alias missing or on two indices
+    current = list(es.indices.get_alias(name=alias)) if es.indices.exists_alias(name=alias) else []
+    actions = [{"remove": {"index": name, "alias": alias}} for name in current if name != new_index]
+    actions.append({"add": {"index": new_index, "alias": alias}})
+    es.indices.update_aliases(actions=actions)
 
 
 def versions(es, alias: str) -> list[str]:
