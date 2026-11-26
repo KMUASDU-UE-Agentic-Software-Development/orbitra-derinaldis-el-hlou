@@ -11,13 +11,18 @@ from collections import defaultdict  # noqa: F401 - used in TODO 3.2
 # Never send the vectors back: 1536 floats per hit is pure network and JSON cost.
 SOURCE_FIELDS = ["chunk_id", "source", "section", "text"]
 
+# BM25 field boosts (lab 2: change these and measure), e.g. "section^2", "text.ids^3".
+# Equal weights = the baseline. text.ids keeps identifiers such as ORB-9001 whole.
+BM25_FIELDS = ["section", "text", "text.ids"]
+
 
 def bm25_query(question: str, size: int) -> dict:
-    # TODO 2.1: the BM25 request body
-    # A BM25 request of `size` hits over the section, the text and its identifier sub-field,
-    # returning SOURCE_FIELDS only (never the vectors).
-    # YOUR DECISION: the weight of each field. Measure your choice (lab 2) and keep the numbers.
-    raise NotImplementedError("TODO 2.1")
+    """BM25 request body: `size` hits over section, text and text.ids, SOURCE_FIELDS only."""
+    return {
+        "size": size,
+        "query": {"multi_match": {"query": question, "fields": BM25_FIELDS}},
+        "_source": SOURCE_FIELDS,
+    }
 
 
 def knn_query(vector: list[float], k: int, num_candidates: int, filter: dict | None = None) -> dict:
