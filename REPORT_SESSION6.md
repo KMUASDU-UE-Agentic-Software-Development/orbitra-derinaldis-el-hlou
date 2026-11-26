@@ -15,17 +15,18 @@ Decision — versions kept behind the alias (INDEX_KEEP_VERSIONS): 3 · why: eac
 Second ingestion: embedding tokens billed = 0 · why: the embedding cache (data/embeddings-cache.jsonl) stores each vector by model, dimensions and text hash; the texts did not change, so every vector was reused and the model was not called.
 
 ## Lab 2 — BM25
-Prompt: ______
-Refused / corrected: ______
+Prompt: "In orbitra/search/queries.py, implement TODO 2.1: the BM25 query. It searches section, text and text.ids, and never returns the embedding field. The tests in tests/test_search_retrieval.py are the specification: do not edit them. Implement only TODO 2.1. Tell me where the field boosts are set, so I can change them and measure. Plan first, then implement, then run pytest tests/test_search_retrieval.py -k bm25."
+Refused / corrected: Plan accepted (only bm25_query + a BM25_FIELDS constant; _source = SOURCE_FIELDS, so no embedding). -k bm25 also selects the degraded-mode test, which depends on TODO 4.2: expected failure until lab 4, left untouched. Applied the teacher's fix in evaluate.py (try/except NotImplementedError around the gate) so the eval runs before lab 4. Refused Claude's offer to change the mapping (section.ids sub-field, stop filter): outside TODO 2.1.
 
 | weights tried | hit@1 | recall@5 | exact identifier | paraphrase | p95_ms |
 |---|---|---|---|---|---|
-| memory (baseline) | 0.63 | 0.84 | 0.67 | 0.50 | |
-| | | | | | |
-| | | | | | |
+| memory (baseline) | 0.63 | 0.84 | 0.67 | 0.50 | 0.9 |
+| bm25 section, text, text.ids (1/1/1) | 0.47 | 0.89 | 0.67 | 0.75 | 236.9 |
+| bm25 section^2, text, text.ids^2 | 0.47 | 0.87 | 0.67 | 0.75 | n/r |
+| bm25 section, text, text.ids^3 | 0.47 | 0.82 | 0.33 | n/r | n/r |
 
-Decision — weights kept: ______ · why: ______
-Q11 moves because ______ ; Q9 does not because ______
+Decision — weights kept: equal (section, text, text.ids) · why: no setting improved hit@1 (0.47). section^2 + ids^2 lowered multi-document recall@5 from 1.0 to 0.88. ids^3 halved exact-identifier recall@5 (0.67 → 0.33): the identifier analyzer has no stop-word filter, so boosting text.ids also boosts filler words ("we", "the", "what") and wrong chunks climb. Equal weights are the best measured setting. Latency (~125–135 ms p50) is mostly the network round trip. Possible fixes (outside TODO 2.1, need a re-ingest): a section.ids sub-field, or a stop filter on the identifier analyzer.
+Q11 moves because Elasticsearch also searches the section heading, where ORB-9001 appears ("## Error ORB-9001 — Replication lag") and matches the question's tokens (orb, 9001, database): runbook-database.md goes from outside the top 5 (memory) to rank 4 (bm25). It stays at rank 4 because the code is only in the heading, which has no ids sub-field, so the exact code is never matched as a whole ; Q9 does not because it is a paraphrase ("ship code", "winter holidays") with no word in common with the right section ("deployment", "December"): lexical BM25 scores it ~0 whatever the weights. That needs vector search (lab 3).
 
 ## Lab 3 — Vectors and hybrid
 Prompt: ______
