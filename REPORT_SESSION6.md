@@ -9,10 +9,10 @@ For every lab: **your prompt**, **what Claude got wrong or proposed that you ref
 decision and why**.
 
 ## Lab 1 — Index
-Prompt: ______
-Refused / corrected: ______
-Decision — versions kept behind the alias (INDEX_KEEP_VERSIONS): ____ · why: ______
-Second ingestion: embedding tokens billed = ____ · why: ______
+Prompt: "In orbitra/search/indexing.py, implement TODO 1.1 to 1.3. The tests in tests/test_search_indexing.py are the specification: do not edit them. The vector index type comes from the index_type argument. Keep "dynamic": "strict". Plan first, then implement, then run the tests." (the example prompt from the guide)
+Refused / corrected: Plan accepted (only indexing.py, no test touched). Corrected: the first bulk_index sent all 76 chunks in one ~2 MB request, which timed out (10 s) on a slow network. Fix in a separate commit: batches of 50 docs / 1 MB, 60 s timeout for bulk only. The failed run never moved the alias. The two half-loaded indices (0 docs) were checked and deleted so they could not become rollback targets.
+Decision — versions kept behind the alias (INDEX_KEEP_VERSIONS): 3 · why: each version is 660.9 KB for 76 chunks (measured with GET _cat/indices), so one extra copy costs < 1 MB. With 2, a rollback followed by a new ingest deletes the good version and keeps the one I rolled back from; with 3 the good version survives.
+Second ingestion: embedding tokens billed = 0 · why: the embedding cache (data/embeddings-cache.jsonl) stores each vector by model, dimensions and text hash; the texts did not change, so every vector was reused and the model was not called.
 
 ## Lab 2 — BM25
 Prompt: ______
