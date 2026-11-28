@@ -16,6 +16,8 @@ import os
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Protocol
 
 Clock = Callable[[], float]  # epoch seconds (wall clock: days are UTC days)
 
@@ -107,3 +109,60 @@ class QuotaSettings:
             price_in=_price_env(env, PRICE_IN_VAR),
             price_out=_price_env(env, PRICE_OUT_VAR),
         )
+
+
+# ---------------------------------------------------------------------------
+# Usage store: in memory, one process. Counters are keyed by (user, UTC day), so a new day starts
+# from zero without any background job. A restart resets everything (spec §3).
+# ---------------------------------------------------------------------------
+
+_DAY = 86_400
+
+
+def utc_day(now: float) -> str:
+    return datetime.fromtimestamp(now, tz=timezone.utc).date().isoformat()
+
+
+def seconds_to_utc_midnight(now: float) -> int:
+    """Whole seconds until the next UTC midnight, rounded up, at least 1 (Retry-After)."""
+    next_midnight = (math.floor(now / _DAY) + 1) * _DAY  # epoch days are UTC days
+    return max(1, math.ceil(next_midnight - now))
+
+
+@dataclass
+class DayUsage:
+    requests: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+
+    @property
+    def tokens_used(self) -> int:
+        return self.input_tokens + self.output_tokens
+
+
+class UsageStore(Protocol):
+    def count_request(self, user: str, now: float) -> None: ...
+    def day_usage(self, user: str, now: float) -> DayUsage: ...
+    def add_tokens(self, user: str, now: float, input_tokens: int, output_tokens: int) -> None: ...
+
+
+class InMemoryUsageStore:
+    """Synchronous on purpose: no await inside an operation, so each one is atomic on the event loop."""
+
+    def __init__(self) -> None:
+        self._days: dict[tuple[str, str], DayUsage] = {}
+
+    def _day(self, user: str, now: float) -> DayUsage:
+        return self._days.setdefault((user, utc_day(now)), DayUsage())
+
+    def count_request(self, user: str, now: float) -> None:
+        self._day(user, now).requests += 1
+
+    def day_usage(self, user: str, now: float) -> DayUsage:
+        found = self._days.get((user, utc_day(now)))
+        return DayUsage() if found is None else DayUsage(found.requests, found.input_tokens, found.output_tokens)
+
+    def add_tokens(self, user: str, now: float, input_tokens: int, output_tokens: int) -> None:
+        day = self._day(user, now)
+        day.input_tokens += input_tokens
+        day.output_tokens += output_tokens

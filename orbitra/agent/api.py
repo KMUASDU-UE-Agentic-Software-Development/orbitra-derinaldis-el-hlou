@@ -3,13 +3,15 @@ api.py — The agent over HTTP (FastAPI).
 Specs: specs/production-api.md, specs/per-user-quotas-api-keys.md
 
     POST /ask   {"question": "..."}  + X-API-Key  ->  answer + tool calls + usage
+    GET  /my-usage                   + X-API-Key  ->  the caller's requests, tokens, budget and cost today (UTC)
     GET  /health                     (public)     ->  {"status": "ok", "version": API_VERSION}
 
 Every caller has their own key in ORBITRA_API_KEYS (user1:key1,user2:key2), sent in X-API-Key.
 The app refuses to start when the keys or quota settings are missing or invalid (see quotas.py).
 
 Status codes of POST /ask:
-    200 answer · 401 invalid or missing API key · 422 invalid question (no model call)
+    200 answer · 401 invalid or missing API key · 429 token budget exhausted (Retry-After, no model call)
+    422 invalid question (no model call)
     504 agent hit max_turns · 502 model provider failure · 500 anything else (details in the server log only)
 
 Run (from the project root, with ORBITRA_API_KEYS set in the environment):
@@ -28,6 +30,7 @@ from __future__ import annotations
 
 import hmac
 import logging
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -39,7 +42,8 @@ from fastapi.responses import JSONResponse
 from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, Field, StringConstraints
 
-from .quotas import QuotaSettings
+from ..search.cost import QuestionUsage, cost_usd
+from .quotas import Clock, InMemoryUsageStore, QuotaSettings, UsageStore, seconds_to_utc_midnight, utc_day
 from .step2_agents_sdk import ask, build_agent, extract_tool_calls
 
 API_VERSION = "1.2"  # 1.1: 422 on blank questions, 502 provider errors, generic 500 · 1.2: per-user keys, quotas
@@ -129,6 +133,18 @@ class AskResponse(BaseModel):
     output_tokens: int
 
 
+class UsageResponse(BaseModel):
+    user: str
+    day: str
+    requests: int
+    input_tokens: int
+    output_tokens: int
+    tokens_used: int
+    token_budget: int
+    remaining_tokens: int
+    cost_usd: float
+
+
 # ---------------------------------------------------------------------------
 # Auth and quotas (run in a dependency: BEFORE the body is validated)
 # ---------------------------------------------------------------------------
@@ -166,8 +182,23 @@ async def authenticated_user(request: Request, api_key: Annotated[str | None, Se
     return user
 
 
-async def ask_guard(user: Annotated[str, Depends(authenticated_user)]) -> str:
-    """Everything POST /ask checks before the body: auth (then rate limit and budget)."""
+async def ask_guard(request: Request, user: Annotated[str, Depends(authenticated_user)]) -> str:
+    """Everything POST /ask checks before the body is validated: auth (401), token budget (429), count.
+
+    No await between the checks and the count, so they are atomic on the event loop. A 429 is not
+    counted (spec §6); a request that passes is counted even if it then ends in 422/502/504/500.
+    """
+    settings: QuotaSettings = request.app.state.settings
+    store: UsageStore = request.app.state.store
+    now = request.app.state.clock()
+    if store.day_usage(user, now).tokens_used >= settings.token_budget_per_day:
+        logger.info("Token budget exhausted for user %s", user)
+        raise HTTPException(
+            status_code=429,
+            detail="Token budget exhausted.",
+            headers={"Retry-After": str(seconds_to_utc_midnight(now))},
+        )
+    store.count_request(user, now)
     return user
 
 
@@ -191,6 +222,8 @@ async def ask_endpoint(body: AskRequest, request: Request, user: Annotated[str, 
     if result is None:
         # The max_turns guardrail fired: say so explicitly, never return a half answer.
         raise HTTPException(status_code=504, detail="The agent did not finish within its turn limit.")
+    # Only a finished run has usage; 502/504 record 0 tokens (known limit, spec §9).
+    request.app.state.store.add_tokens(user, request.app.state.clock(), result.input_tokens, result.output_tokens)
     calls = [
         ToolCall(tool=c["tool"], arguments=c["arguments"], output=(c["output"] or "")[:MAX_OUTPUT_CHARS])
         for c in result.tool_calls
@@ -201,6 +234,30 @@ async def ask_endpoint(body: AskRequest, request: Request, user: Annotated[str, 
         model_calls=result.model_calls,
         input_tokens=result.input_tokens,
         output_tokens=result.output_tokens,
+    )
+
+
+@router.get("/my-usage", response_model=UsageResponse)
+async def my_usage(request: Request, user: Annotated[str, Depends(authenticated_user)]) -> UsageResponse:
+    """The caller's own usage today (UTC). Never counted and never rate-limited."""
+    settings: QuotaSettings = request.app.state.settings
+    now = request.app.state.clock()
+    day = request.app.state.store.day_usage(user, now)
+    return UsageResponse(
+        user=user,
+        day=utc_day(now),
+        requests=day.requests,
+        input_tokens=day.input_tokens,
+        output_tokens=day.output_tokens,
+        tokens_used=day.tokens_used,
+        token_budget=settings.token_budget_per_day,
+        remaining_tokens=max(0, settings.token_budget_per_day - day.tokens_used),
+        cost_usd=cost_usd(
+            QuestionUsage(input_tokens=day.input_tokens, output_tokens=day.output_tokens),
+            settings.price_in,
+            settings.price_out,
+            0,
+        ),
     )
 
 
@@ -218,15 +275,24 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     yield
 
 
-def create_app(ask_fn=None, *, settings: QuotaSettings | None = None) -> FastAPI:
-    """Build a new, independent app.
+def create_app(
+    ask_fn=None,
+    *,
+    settings: QuotaSettings | None = None,
+    store: UsageStore | None = None,
+    clock: Clock | None = None,
+) -> FastAPI:
+    """Build a new, independent app (its own counters).
 
     ask_fn: async (question: str) -> result | None, default default_ask.
     settings: None -> QuotaSettings.from_env() at startup (lifespan); importing this module needs no env.
+    store / clock: injectable so tests move time without sleeping. Defaults: InMemoryUsageStore, time.time.
     """
     app = FastAPI(title="Orbitra Ops Copilot — agent", version=API_VERSION, lifespan=_lifespan)
     app.state.ask_fn = ask_fn or default_ask
     app.state.settings = settings
+    app.state.store = store if store is not None else InMemoryUsageStore()
+    app.state.clock = clock or time.time
     app.include_router(router)
     app.add_exception_handler(Exception, _internal_error)
     return app

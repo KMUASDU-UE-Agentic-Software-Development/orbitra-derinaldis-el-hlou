@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import secrets
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 
 import pytest
 from fastapi import FastAPI
@@ -16,7 +17,8 @@ from fastapi.testclient import TestClient
 
 from orbitra.agent import api
 from orbitra.agent.api import UpstreamError, create_app
-from orbitra.agent.quotas import QuotaSettings, parse_api_keys
+from orbitra.agent.quotas import InMemoryUsageStore, QuotaSettings, parse_api_keys
+from orbitra.search.cost import QuestionUsage, cost_usd
 
 AUTH_BODY = {"detail": "Invalid or missing API key."}
 ENV_VARS = (
@@ -295,3 +297,222 @@ def test_keys_never_logged(keys, caplog, fake, header, status):
     for key in (*keys.values(), sent):
         assert key not in caplog.text
         assert key not in r.text
+
+
+# ------------------------------------------------------------------ token budget (fake clock, no sleep)
+
+
+def ts(day: int, hour: int = 12, minute: int = 0, second: float = 0.0) -> float:
+    """Epoch seconds for 2026-11-<day> at the given UTC time."""
+    return datetime(2026, 11, day, hour, minute, tzinfo=timezone.utc).timestamp() + second
+
+
+class FakeClock:
+    def __init__(self, now: float):
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class Env:
+    """One app with its own store and clock, plus helpers to call it as a given user."""
+
+    def __init__(self, keys, fake=None, *, now: float | None = None, store=None, **settings):
+        self.keys = keys
+        self.fake = fake or FakeAsk()
+        self.clock = FakeClock(ts(28) if now is None else now)
+        self.store = store if store is not None else InMemoryUsageStore()
+        self.settings = make_settings(keys, **settings)
+        self.client = client(self.fake, self.settings, store=self.store, clock=self.clock)
+
+    def ask(self, user="alice", body=None):
+        return self.client.post("/ask", json={"question": "abc"} if body is None else body, headers={"X-API-Key": self.keys[user]})
+
+    def usage(self, user="alice"):
+        r = self.client.get("/my-usage", headers={"X-API-Key": self.keys[user]})
+        assert r.status_code == 200
+        return r.json()
+
+
+BUDGET_BODY = {"detail": "Token budget exhausted."}
+
+
+def test_budget_checked_before_ask_fn(keys):
+    env = Env(keys, token_budget_per_day=100)  # one fake run = 100 + 20 tokens
+    assert env.ask().status_code == 200
+    r = env.ask()
+    assert r.status_code == 429
+    assert r.json() == BUDGET_BODY
+    assert r.headers["Retry-After"] == "43200"  # 12:00:00 -> midnight
+    assert len(env.fake.calls) == 1
+
+
+def test_budget_minus_one_is_allowed_and_overshoot_recorded(keys):
+    env = Env(keys, token_budget_per_day=121)
+    assert env.ask().status_code == 200  # 120 used = budget - 1
+    assert env.ask().status_code == 200  # allowed, pushes the total to 240
+    assert env.usage()["tokens_used"] == 240
+    assert env.ask().status_code == 429
+    assert len(env.fake.calls) == 2
+
+
+def test_budget_retry_after_rounds_up_and_resets_at_utc_midnight(keys):
+    env = Env(keys, token_budget_per_day=100, now=ts(28, 23, 59, 59))
+    assert env.ask().status_code == 200
+    env.clock.now = ts(28, 23, 59, 59.2)
+    r = env.ask()
+    assert r.status_code == 429
+    assert r.headers["Retry-After"] == "1"
+    env.clock.now = ts(29, 0, 0)
+    assert env.ask().status_code == 200
+    assert len(env.fake.calls) == 2
+
+
+def test_budget_429_is_not_counted(keys):
+    env = Env(keys, token_budget_per_day=100)
+    env.ask()
+    for _ in range(3):
+        assert env.ask().status_code == 429
+    assert env.usage()["requests"] == 1
+
+
+@pytest.mark.parametrize(
+    ("fake", "body", "status"),
+    [
+        (FakeAsk(), {"question": "  "}, 422),
+        (FakeAsk(), {}, 422),
+        (FakeAsk(exc=UpstreamError("error")), None, 502),
+        (FakeAsk(returns_none=True), None, 504),
+        (FakeAsk(exc=RuntimeError("boom")), None, 500),
+    ],
+    ids=["422-blank", "422-empty", "502", "504", "500"],
+)
+def test_errors_are_counted_with_zero_tokens(keys, fake, body, status):
+    env = Env(keys, fake)
+    assert env.ask(body=body).status_code == status
+    u = env.usage()
+    assert (u["requests"], u["input_tokens"], u["output_tokens"]) == (1, 0, 0)
+
+
+# ------------------------------------------------------------------ GET /my-usage
+
+
+def test_my_usage_exact_json(keys):
+    env = Env(keys, price_in=2.0, price_out=8.0)
+    for _ in range(3):
+        assert env.ask().status_code == 200
+    expected_cost = cost_usd(QuestionUsage(input_tokens=300, output_tokens=60), 2.0, 8.0, 0)
+    assert expected_cost == 0.00108
+    assert env.usage() == {
+        "user": "alice",
+        "day": "2026-11-28",
+        "requests": 3,
+        "input_tokens": 300,
+        "output_tokens": 60,
+        "tokens_used": 360,
+        "token_budget": 50_000,
+        "remaining_tokens": 49_640,
+        "cost_usd": expected_cost,
+    }
+
+
+def test_my_usage_new_user_is_zero(keys):
+    env = Env(keys, price_in=2.0, price_out=8.0)
+    assert env.usage("bob") == {
+        "user": "bob",
+        "day": "2026-11-28",
+        "requests": 0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "tokens_used": 0,
+        "token_budget": 50_000,
+        "remaining_tokens": 50_000,
+        "cost_usd": 0.0,
+    }
+
+
+def test_my_usage_remaining_clamped_at_zero_and_not_refused(keys):
+    env = Env(keys, token_budget_per_day=100)
+    env.ask()
+    assert env.ask().status_code == 429
+    u = env.usage()
+    assert (u["tokens_used"], u["remaining_tokens"]) == (120, 0)
+
+
+def test_my_usage_not_counted(keys):
+    env = Env(keys)
+    for _ in range(5):
+        env.usage()
+    assert env.usage()["requests"] == 0
+
+
+def test_my_usage_needs_a_key(keys):
+    env = Env(keys)
+    for headers, case in _bad_headers(keys):
+        r = env.client.get("/my-usage", headers=headers)
+        assert r.status_code == 401, case
+        assert r.json() == AUTH_BODY, case
+        assert r.headers["WWW-Authenticate"] == "ApiKey", case
+
+
+def test_my_usage_only_shows_the_caller(keys):
+    env = Env(keys)
+    env.ask("alice")
+    env.ask("alice")
+    assert env.usage("bob")["requests"] == 0
+    assert env.usage("alice")["requests"] == 2
+    assert "alice" not in env.client.get("/my-usage", headers={"X-API-Key": keys["bob"]}).text
+
+
+def test_my_usage_resets_at_utc_midnight(keys):
+    env = Env(keys, now=ts(28, 23, 59, 59))
+    env.ask()
+    assert env.usage()["requests"] == 1
+    env.clock.now = ts(29, 0, 0)
+    u = env.usage()
+    assert (u["day"], u["requests"], u["tokens_used"], u["remaining_tokens"]) == ("2026-11-29", 0, 0, 50_000)
+
+
+def test_prices_default_to_zero_cost(keys):
+    env = Env(keys)
+    env.ask()
+    assert env.usage()["cost_usd"] == 0.0
+
+
+class SpyStore(InMemoryUsageStore):
+    def __init__(self):
+        super().__init__()
+        self.touched: list[str] = []
+
+    def __getattribute__(self, name):
+        if not name.startswith("_") and name != "touched":
+            object.__getattribute__(self, "touched").append(name)
+        return object.__getattribute__(self, name)
+
+
+def test_health_never_touches_the_store(keys):
+    store = SpyStore()
+    env = Env(keys, store=store)
+    assert env.client.get("/health").status_code == 200
+    assert store.touched == []
+    env.ask()
+    assert store.touched, "the spy must see /ask"
+
+
+def test_two_apps_share_no_counters(keys):
+    a, b = Env(keys), Env(keys)
+    a.ask()
+    assert a.usage()["requests"] == 1
+    assert b.usage()["requests"] == 0
+
+
+def test_budget_429_does_not_log_the_key(keys, caplog):
+    env = Env(keys, token_budget_per_day=100)
+    env.ask()
+    with caplog.at_level(logging.DEBUG):
+        r = env.ask()
+    assert r.status_code == 429
+    assert "alice" in caplog.text  # the user id may be logged
+    for key in keys.values():
+        assert key not in caplog.text
