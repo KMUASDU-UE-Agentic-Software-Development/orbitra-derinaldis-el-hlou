@@ -165,6 +165,7 @@ Each line is a command or a precise observable behaviour.
 - **Existing tests in `tests/test_api.py`:** this is a requirement change. Only the `client_for` helper is updated: it passes a `QuotaSettings` with a generated test key (high limits) and sends `X-API-Key` on every request. No assertion is touched. Auth is never disabled.
 - **Tokens lost on 504/502:** a known limit. These runs record 0 tokens. Carrying partial usage out of `ask()`/`default_ask` is left to a later iteration (it touches `step2_agents_sdk.py`, which is out of scope here).
 - **Budget overshoot:** accepted for now. Concurrent in-flight runs of one user may all pass the budget check. A per-user concurrency cap is the next step, not part of this feature.
+- **`API_VERSION` assertion in `tests/test_api.py`:** it asserted `"1.1"`; the bump to `"1.2"` is a requirement change, so that one literal is updated (the only assertion touched).
 - **Single-key LAB ticket D:** `ORBITRA_API_KEYS` replaces the singular `ORBITRA_API_KEY`. The singular variable is not read.
 
 ## 10. Assumptions

@@ -1,39 +1,48 @@
 """
-api.py — The agent over HTTP (FastAPI). Spec: specs/production-api.md
+api.py — The agent over HTTP (FastAPI).
+Specs: specs/production-api.md, specs/per-user-quotas-api-keys.md
 
-    POST /ask   {"question": "..."}  ->  answer + tool calls + usage
-    GET  /health                     ->  {"status": "ok", "version": API_VERSION}
+    POST /ask   {"question": "..."}  + X-API-Key  ->  answer + tool calls + usage
+    GET  /health                     (public)     ->  {"status": "ok", "version": API_VERSION}
+
+Every caller has their own key in ORBITRA_API_KEYS (user1:key1,user2:key2), sent in X-API-Key.
+The app refuses to start when the keys or quota settings are missing or invalid (see quotas.py).
 
 Status codes of POST /ask:
-    200 answer · 422 invalid question (no model call) · 504 agent hit max_turns
-    502 model provider failure · 500 anything else (details in the server log only)
+    200 answer · 401 invalid or missing API key · 422 invalid question (no model call)
+    504 agent hit max_turns · 502 model provider failure · 500 anything else (details in the server log only)
 
-Run (from the project root):
+Run (from the project root, with ORBITRA_API_KEYS set in the environment):
     uvicorn orbitra.agent.api:app --reload
     then open http://127.0.0.1:8000/docs
 
-Tests build their own app with a fake agent:
-    app = create_app(ask_fn=my_fake)      # async (question: str) -> result | None
+Tests build their own app with a fake agent and explicit settings:
+    app = create_app(ask_fn=my_fake, settings=QuotaSettings(api_keys={...}))
 
 Already have a FastAPI app in your copilot? Do not start a second one:
     from orbitra.agent.api import router as agent_router
-    app.include_router(agent_router)      # uses default_ask
+    app.include_router(agent_router)      # needs app.state.settings, else /ask fails closed with 500
 """
 
 from __future__ import annotations
 
+import hmac
 import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Annotated
 
 import openai
-from fastapi import APIRouter, FastAPI, HTTPException, Request
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Security
 from fastapi.responses import JSONResponse
+from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, Field, StringConstraints
 
+from .quotas import QuotaSettings
 from .step2_agents_sdk import ask, build_agent, extract_tool_calls
 
-API_VERSION = "1.1"  # 1.1: 422 on blank questions, 502 provider errors, generic 500
+API_VERSION = "1.2"  # 1.1: 422 on blank questions, 502 provider errors, generic 500 · 1.2: per-user keys, quotas
 MAX_OUTPUT_CHARS = 500  # keep responses compact: a client does not need whole documents
 
 logger = logging.getLogger(__name__)
@@ -120,6 +129,48 @@ class AskResponse(BaseModel):
     output_tokens: int
 
 
+# ---------------------------------------------------------------------------
+# Auth and quotas (run in a dependency: BEFORE the body is validated)
+# ---------------------------------------------------------------------------
+
+AUTH_ERROR = "Invalid or missing API key."
+_api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False, description="Your personal Orbitra API key.")
+
+
+def _settings(request: Request) -> QuotaSettings:
+    """Fail closed: without settings (router used outside create_app) nothing is served."""
+    settings = getattr(request.app.state, "settings", None)
+    if not isinstance(settings, QuotaSettings):
+        logger.error("No quota settings on the app (built without create_app?): refusing %s", request.url.path)
+        raise HTTPException(status_code=500, detail="Internal error")
+    return settings
+
+
+def _match_user(settings: QuotaSettings, presented: str) -> str | None:
+    """Constant-time lookup: compares against EVERY key, never stops at the first match."""
+    candidate = presented.encode("utf-8")  # bytes: compare_digest on non-ASCII str would raise
+    matched = None
+    for user, key in settings.api_keys.items():
+        if hmac.compare_digest(candidate, key.encode("utf-8")):
+            matched = user
+    return matched
+
+
+async def authenticated_user(request: Request, api_key: Annotated[str | None, Security(_api_key_header)]) -> str:
+    """The caller's user id, or 401. The header is never logged and never echoed."""
+    settings = _settings(request)
+    user = _match_user(settings, api_key or "")
+    if user is None:
+        logger.info("Rejected %s %s: invalid or missing API key", request.method, request.url.path)
+        raise HTTPException(status_code=401, detail=AUTH_ERROR, headers={"WWW-Authenticate": "ApiKey"})
+    return user
+
+
+async def ask_guard(user: Annotated[str, Depends(authenticated_user)]) -> str:
+    """Everything POST /ask checks before the body: auth (then rate limit and budget)."""
+    return user
+
+
 router = APIRouter()
 
 
@@ -129,7 +180,7 @@ async def health() -> dict:
 
 
 @router.post("/ask", response_model=AskResponse)
-async def ask_endpoint(body: AskRequest, request: Request) -> AskResponse:
+async def ask_endpoint(body: AskRequest, request: Request, user: Annotated[str, Depends(ask_guard)]) -> AskResponse:
     ask_fn = getattr(request.app.state, "ask_fn", default_ask)
     try:
         result = await ask_fn(body.question)
@@ -159,10 +210,23 @@ async def _internal_error(request: Request, exc: Exception) -> JSONResponse:
     return JSONResponse(status_code=500, content={"detail": "Internal error"})
 
 
-def create_app(ask_fn=None) -> FastAPI:
-    """Build a new, independent app. ask_fn: async (question: str) -> result | None, default default_ask."""
-    app = FastAPI(title="Orbitra Ops Copilot — agent", version=API_VERSION)
+@asynccontextmanager
+async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
+    # Startup refusal: a ValueError here makes uvicorn exit with a non-zero code before serving.
+    if app.state.settings is None:
+        app.state.settings = QuotaSettings.from_env()
+    yield
+
+
+def create_app(ask_fn=None, *, settings: QuotaSettings | None = None) -> FastAPI:
+    """Build a new, independent app.
+
+    ask_fn: async (question: str) -> result | None, default default_ask.
+    settings: None -> QuotaSettings.from_env() at startup (lifespan); importing this module needs no env.
+    """
+    app = FastAPI(title="Orbitra Ops Copilot — agent", version=API_VERSION, lifespan=_lifespan)
     app.state.ask_fn = ask_fn or default_ask
+    app.state.settings = settings
     app.include_router(router)
     app.add_exception_handler(Exception, _internal_error)
     return app
