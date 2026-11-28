@@ -49,13 +49,14 @@ problem (e.g. "ORBITRA_API_KEYS: key for user 'bob' is shorter than 32 character
 Check order for `POST /ask`:
 1. auth → 401
 2. rate limit → 429
-3. count the request
-4. token budget → 429
+3. token budget → 429
+4. count the request (rate window and day)
 5. body validation → 422
 6. `ask_fn`
 7. record tokens
 
 Steps 1–4 run in a FastAPI dependency, which is resolved before the body is validated. This is why a 422 still counts as a request.
+Steps 2–4 run with no `await` in between, so checking and counting are atomic. A request refused at step 2 or 3 is never counted (see §9).
 
 | Interface | Input | Output | Errors |
 |---|---|---|---|
@@ -89,7 +90,7 @@ Steps 1–4 run in a FastAPI dependency, which is resolved before the body is va
 - `QuotaSettings` (frozen dataclass): `api_keys`, `rate_limit_per_min`, `token_budget_per_day`, `price_in`, `price_out`. `QuotaSettings.from_env()` raises `ValueError`.
   Its `repr` **must not** show the keys (e.g. `field(repr=False)`).
 - `Clock = Callable[[], float]` returns epoch seconds (default `time.time`). It is wall-clock time because days are UTC.
-- `UsageStore` (in-memory, default `InMemoryUsageStore`). Its operations are: check-and-count a request in the rate window, get a user's day usage, and add tokens.
+- `UsageStore` (in-memory, default `InMemoryUsageStore`). Its operations are: check the rate window (`rate_retry_after`, which returns `None` or the `Retry-After` seconds and counts nothing), count a request in the rate window and the day (`count_request`), get a user's day usage (`day_usage`), and add tokens (`add_tokens`). The check and the count are separate so the budget check can run between them. They are called in sequence with no `await`, which keeps them atomic (see §9).
   All counters are keyed by (user, UTC day) or (user, window start), so a new day or window starts from zero without a background job.
 - `create_app(ask_fn=None, *, settings: QuotaSettings | None = None, store: UsageStore | None = None, clock: Clock | None = None) -> FastAPI`.
   - If `settings` is `None`, it is loaded by `QuotaSettings.from_env()` **in the app lifespan startup**. On `ValueError` the startup raises and uvicorn exits with a non-zero code.
@@ -166,6 +167,7 @@ Each line is a command or a precise observable behaviour.
 - **Tokens lost on 504/502:** a known limit. These runs record 0 tokens. Carrying partial usage out of `ask()`/`default_ask` is left to a later iteration (it touches `step2_agents_sdk.py`, which is out of scope here).
 - **Budget overshoot:** accepted for now. Concurrent in-flight runs of one user may all pass the budget check. A per-user concurrency cap is the next step, not part of this feature.
 - **`API_VERSION` assertion in `tests/test_api.py`:** it asserted `"1.1"`; the bump to `"1.2"` is a requirement change, so that one literal is updated (the only assertion touched).
+- **A budget 429 is not counted (check order):** the first draft of §4 counted the request *before* the budget check, which contradicted §6 ("a 429, rate or budget, is not counted and does not use the rate window"). We follow §6. A refused request never reached the model, so counting it would charge the caller and use up their rate window for a call that was never served. Over-budget clients that retry would also lock themselves out of the rate window and keep going. The budget check therefore runs before the count. The rate limit still runs first, so when both are exceeded the caller gets "Rate limit exceeded." As a result the store exposes a check (`rate_retry_after`) and a count (`count_request`), called one after the other with no `await`, instead of one check-and-count operation.
 - **Single-key LAB ticket D:** `ORBITRA_API_KEYS` replaces the singular `ORBITRA_API_KEY`. The singular variable is not read.
 
 ## 10. Assumptions
