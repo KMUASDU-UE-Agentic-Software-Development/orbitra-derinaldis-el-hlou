@@ -6,7 +6,8 @@ quotas.py — per-user API keys and quota settings. Spec: specs/per-user-quotas-
     ORBITRA_TOKEN_BUDGET_PER_DAY=50000         input + output tokens per user per UTC day
     PRICE_CHAT_IN_PER_1M / PRICE_CHAT_OUT_PER_1M   USD per 1M tokens, for GET /my-usage
 
-Every error message names the variable and the problem, and NEVER contains a key value.
+Every error message names the variable, the entry position and the problem. It NEVER contains a key
+value, nor the user part of an entry.
 """
 
 from __future__ import annotations
@@ -36,29 +37,35 @@ def parse_api_keys(raw: str | None) -> dict[str, str]:
     if raw is None or not raw.strip():
         raise ValueError(f"{KEYS_VAR}: not set (expected 'user1:key1,user2:key2')")
     keys: dict[str, str] = {}
-    seen_keys: set[str] = set()
+    first_entry_of_key: dict[str, int] = {}
+    first_entry_of_user: dict[str, int] = {}
     for position, item in enumerate(raw.split(","), start=1):
         item = item.strip()
         if not item:
             continue
         user, sep, key = item.partition(":")  # split on the FIRST ':'; a key may contain ':'
-        # The user part is not echoed until it is known to be a valid id (it could be a pasted key).
+        # Entries are named by position only, NEVER by their user part: a key pasted in the wrong order
+        # (<key>:alice) passes the user-id pattern, since generated keys use the same characters.
+        where = f"{KEYS_VAR}: entry #{position}"
         if not sep:
-            raise ValueError(f"{KEYS_VAR}: item {position} has no ':' between user and key")
+            raise ValueError(f"{where} has no ':' between user and key")
         if not _USER_ID.fullmatch(user):
-            raise ValueError(f"{KEYS_VAR}: item {position} has an invalid user id (expected [A-Za-z0-9_-]{{1,64}})")
+            raise ValueError(f"{where}: invalid user id (expected [A-Za-z0-9_-]{{1,64}})")
         if not key:
-            raise ValueError(f"{KEYS_VAR}: key for user '{user}' is empty")
+            raise ValueError(f"{where}: key is empty")
         if len(key) < MIN_KEY_LENGTH:
-            raise ValueError(f"{KEYS_VAR}: key for user '{user}' is shorter than {MIN_KEY_LENGTH} characters")
+            raise ValueError(f"{where}: key is shorter than {MIN_KEY_LENGTH} characters")
+        if not key.isascii():
+            raise ValueError(f"{where}: key contains non-ASCII characters")
         if any(c.isspace() for c in key):
-            raise ValueError(f"{KEYS_VAR}: key for user '{user}' contains whitespace")
-        if user in keys:
-            raise ValueError(f"{KEYS_VAR}: user '{user}' is listed more than once")
-        if key in seen_keys:
-            raise ValueError(f"{KEYS_VAR}: key for user '{user}' is already used by another user")
+            raise ValueError(f"{where}: key contains whitespace")
+        if user in first_entry_of_user:
+            raise ValueError(f"{where}: same user as entry #{first_entry_of_user[user]}")
+        if key in first_entry_of_key:
+            raise ValueError(f"{where}: same key as entry #{first_entry_of_key[key]}")
         keys[user] = key
-        seen_keys.add(key)
+        first_entry_of_user[user] = position
+        first_entry_of_key[key] = position
     if not keys:
         raise ValueError(f"{KEYS_VAR}: no 'user:key' pair found")
     return keys

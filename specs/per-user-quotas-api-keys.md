@@ -36,13 +36,15 @@ and cost with `GET /my-usage`.
 
 | Variable | Format | Default | Invalid → |
 |---|---|---|---|
-| `ORBITRA_API_KEYS` | `user1:key1,user2:key2`. Whitespace around items is stripped. User id matches `[A-Za-z0-9_-]{1,64}`. Key has ≥ 32 chars and contains no `,` and no whitespace. User ids are unique and keys are unique. | **none** (required) | startup fails |
+| `ORBITRA_API_KEYS` | `user1:key1,user2:key2`. Whitespace around items is stripped. User id matches `[A-Za-z0-9_-]{1,64}`. Key has ≥ 32 chars, is ASCII only, and contains no `,` and no whitespace. User ids are unique and keys are unique. | **none** (required) | startup fails |
 | `ORBITRA_RATE_LIMIT_PER_MIN` | integer ≥ 1 | `10` | startup fails |
 | `ORBITRA_TOKEN_BUDGET_PER_DAY` | integer ≥ 1 (input + output tokens) | `50000` | startup fails |
 | `PRICE_CHAT_IN_PER_1M`, `PRICE_CHAT_OUT_PER_1M` | float ≥ 0, USD per 1M tokens (already used by `orbitra/search/settings.py`) | `0` | startup fails |
 
-A key is split from its user on the **first** `:`. A startup error message names the variable and the
-problem (e.g. "ORBITRA_API_KEYS: key for user 'bob' is shorter than 32 characters"). It **never contains a key value**.
+A key is split from its user on the **first** `:`. A startup error message names the variable, the entry's
+position and the problem (e.g. "ORBITRA_API_KEYS: entry #2: key is shorter than 32 characters"). It **never contains a key
+value, nor the user part of an entry**: a key pasted in the wrong order (`<key>:alice`) matches the user-id pattern, so
+echoing the user part could print a key.
 
 ### HTTP
 
@@ -56,6 +58,8 @@ Check order for `POST /ask`:
 7. record tokens
 
 Steps 1–4 run in a FastAPI dependency, which is resolved before the body is validated. This is why a 422 still counts as a request.
+Exception: FastAPI decodes a JSON body *before* it runs any dependency. A body that is not valid JSON therefore gets
+422 before auth, even without a key, and is not counted. It never reaches the model (known limit, see §9).
 Steps 2–4 run with no `await` in between, so checking and counting are atomic. A request refused at step 2 or 3 is never counted (see §9).
 
 | Interface | Input | Output | Errors |
@@ -113,9 +117,12 @@ Steps 2–4 run with no `await` in between, so checking and counting are atomic.
 
 ## 6. Edge cases
 - No `X-API-Key` header, `X-API-Key: ""`, a wrong key, the right key with an extra space, or a valid key of *another* user's length but wrong content → the same 401 body. `ask_fn` is not called and nothing is counted.
-- A valid key with surrounding whitespace in the header → 401 (no stripping of the header).
+- A valid key with surrounding whitespace in the header: the app does no stripping of its own. Under uvicorn, though,
+  the HTTP parser strips surrounding whitespace from header values before the app sees them, so the key authenticates.
+  The spec makes no promise of a 401 here (see §9). The offline tests only show that the app does not strip.
 - A non-ASCII header value → 401, not 500.
-- `ORBITRA_API_KEYS` unset, empty, only commas, `alice` with no `:`, an empty user, an empty key, a key < 32 chars, a duplicate user, or a duplicate key → the startup fails with a message that contains no key.
+- A body that is not valid JSON → 422 before auth (with or without a key), not counted, no model call (see §9).
+- `ORBITRA_API_KEYS` unset, empty, only commas, `alice` with no `:`, an empty user, an empty key, a key < 32 chars, a non-ASCII key, a duplicate user, a duplicate key, or a key and user in swapped order (`<key>:alice`) → the startup fails with a message that contains neither a key nor a user part.
 - `ORBITRA_RATE_LIMIT_PER_MIN=0`, `-1` or `abc`, and the same for the budget → the startup fails.
 - Rate limit at N=10: the 10th request in the window → passes; the 11th → 429 with `Retry-After` = seconds to the window end. After the clock is advanced past the window end, the next request passes.
 - Rate limits are per user: alice being limited does not affect bob.
@@ -124,6 +131,8 @@ Steps 2–4 run with no `await` in between, so checking and counting are atomic.
 - 504 (`ask_fn` returns `None`) and 502 (`UpstreamError`) record **0 tokens** (the run's usage is not available; a known limit, see the decisions in §9).
 - Budget: `tokens_used ≥ budget` → 429 before `ask_fn` (the fake records no call). `tokens_used = budget - 1` → the call is allowed, and the run may push the total over the budget. The overshoot is recorded, and the next call → 429.
 - Day boundary: usage recorded at 23:59:59 UTC; after the clock moves to 00:00:00 UTC the next day, `/my-usage` shows 0 and the budget is available again. The budget `Retry-After` at 23:59:59.2 → 1.
+- A run that crosses UTC midnight: the request is counted on the day it started (day 1), and its tokens on the day it
+  finished (day 2), because the clock is read again when the tokens are recorded (see §9).
 - `/my-usage` for a user with no calls today → every counter is 0, `remaining_tokens = budget`, `cost_usd = 0.0`.
 - `/my-usage` never increments `requests` and is never refused with 429, even when the user is rate-limited or over budget.
 - Prices of 0 (default) → `cost_usd = 0.0`.
@@ -169,6 +178,21 @@ Each line is a command or a precise observable behaviour.
 - **`API_VERSION` assertion in `tests/test_api.py`:** it asserted `"1.1"`; the bump to `"1.2"` is a requirement change, so that one literal is updated (the only assertion touched).
 - **A budget 429 is not counted (check order):** the first draft of §4 counted the request *before* the budget check, which contradicted §6 ("a 429, rate or budget, is not counted and does not use the rate window"). We follow §6. A refused request never reached the model, so counting it would charge the caller and use up their rate window for a call that was never served. Over-budget clients that retry would also lock themselves out of the rate window and keep going. The budget check therefore runs before the count. The rate limit still runs first, so when both are exceeded the caller gets "Rate limit exceeded." As a result the store exposes a check (`rate_retry_after`) and a count (`count_request`), called one after the other with no `await`, instead of one check-and-count operation.
 - **Single-key LAB ticket D:** `ORBITRA_API_KEYS` replaces the singular `ORBITRA_API_KEY`. The singular variable is not read.
+
+### Decisions after the code review
+- **Startup messages name the entry, not the user:** a key pasted in the wrong order (`<key>:alice`) passes the
+  user-id pattern, since generated keys use the same characters. Messages therefore say "entry #N" and never echo the user part.
+- **Non-ASCII keys are refused at startup:** Starlette decodes header values as latin-1 and the comparison is on UTF-8
+  bytes, so a non-ASCII key could never authenticate.
+- **Non-JSON body → 422 before auth (known limit):** FastAPI decodes the JSON body before it runs dependencies. Such a
+  request gets 422 even without a key, is not counted, and never reaches the model. Moving auth into middleware to
+  fix this is left for later.
+- **Whitespace around the header value:** uvicorn's HTTP parser strips it before the app sees it, so the app cannot
+  return 401 for it. The spec no longer promises it. The offline tests only show that the app does no stripping of its own.
+- **A run crossing UTC midnight (known limit):** the request is counted on day 1 and its tokens on day 2. This is harmless:
+  each day's numbers stay correct for the work recorded on that day.
+- **`QuotaSettings` is not hashable (won't fix):** it is a frozen dataclass with a `dict` field, so `hash()` raises
+  `TypeError`, and the dict itself can still be changed in place. Nothing hashes it or changes it, so this is left as is.
 
 ## 10. Assumptions
 - `AskResult` already carries `input_tokens` and `output_tokens` summed over every turn of the run by the SDK (read in `api.py` / `orbitra/search/cost.py`). The budget uses `input_tokens + output_tokens`.

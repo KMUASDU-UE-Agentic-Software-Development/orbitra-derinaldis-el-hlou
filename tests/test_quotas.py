@@ -107,10 +107,13 @@ SECRET = "s3cr3t-" + "k" * 40  # obviously fake, lives only in tests/
         f"{'u' * 65}:{SECRET}",  # user id too long
         f"alice:{SECRET},alice:{SECRET}x",  # duplicate user
         f"alice:{SECRET},bob:{SECRET}",  # duplicate key
+        f"{SECRET}:alice",  # swapped order: the key is in the user position and matches the user-id pattern
+        f"alice:{SECRET}é",  # non-ASCII key
     ],
     ids=[
         "unset", "empty", "blank", "only-commas", "no-colon", "empty-user", "empty-key", "short-key",
         "key-with-space", "user-with-space", "user-bad-char", "user-too-long", "dup-user", "dup-key",
+        "swapped-key-user", "non-ascii-key",
     ],
 )
 def test_parse_api_keys_invalid(raw):
@@ -120,12 +123,26 @@ def test_parse_api_keys_invalid(raw):
     assert "ORBITRA_API_KEYS" in message
     for fragment in (SECRET, SECRET[:20], SECRET[20:], SECRET[:31]):
         assert fragment not in message
+    assert "alice" not in message  # the user part of an entry is never echoed either
 
 
-def test_short_key_message_names_the_user_not_the_key():
-    with pytest.raises(ValueError, match="'bob'.*shorter than 32") as info:
-        parse_api_keys("bob:" + SECRET[:10])
+def test_swapped_generated_key_is_not_echoed():
+    key = secrets.token_hex(32)  # 64 chars of [0-9a-f]: a valid-looking user id
+    with pytest.raises(ValueError, match="entry #1") as info:
+        parse_api_keys(f"{key}:alice")
+    assert key not in str(info.value)
+
+
+def test_error_message_names_the_entry_position_not_the_user():
+    with pytest.raises(ValueError, match=r"entry #2: key is shorter than 32") as info:
+        parse_api_keys(f"alice:{SECRET},bob:{SECRET[:10]}")
+    assert "bob" not in str(info.value)
     assert SECRET[:10] not in str(info.value)
+
+
+def test_non_ascii_key_is_rejected():
+    with pytest.raises(ValueError, match=r"entry #1: key contains non-ASCII characters"):
+        parse_api_keys("alice:" + "é" * 40)
 
 
 # ------------------------------------------------------------------ QuotaSettings.from_env
@@ -193,8 +210,10 @@ def _bad_headers(keys):
         ({}, "missing"),
         ({"X-API-Key": ""}, "empty"),
         ({"X-API-Key": new_key()}, "wrong"),
-        ({"X-API-Key": alice + " "}, "trailing-space"),
-        ({"X-API-Key": " " + alice}, "leading-space"),
+        # These two only show that the app does no stripping of its own. Under uvicorn the HTTP parser
+        # strips surrounding whitespace from header values first, so there the key authenticates (spec §9).
+        ({"X-API-Key": alice + " "}, "trailing-space-unstripped"),
+        ({"X-API-Key": " " + alice}, "leading-space-unstripped"),
         ({"X-API-Key": other_wrong}, "same-length-as-bob"),
         ({"X-API-Key": "clé-ünïcødé".encode()}, "non-ascii-utf8"),
         ({"X-API-Key": b"\xe9\xff" * 20}, "non-ascii-latin1"),
