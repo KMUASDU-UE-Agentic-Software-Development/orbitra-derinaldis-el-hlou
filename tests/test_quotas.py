@@ -516,3 +516,81 @@ def test_budget_429_does_not_log_the_key(keys, caplog):
     assert "alice" in caplog.text  # the user id may be logged
     for key in keys.values():
         assert key not in caplog.text
+
+
+# ------------------------------------------------------------------ rate limit (fixed 60 s window)
+
+RATE_BODY = {"detail": "Rate limit exceeded."}
+WINDOW_START = ts(28)  # 12:00:00 UTC is a window boundary
+
+
+def test_rate_limit_nth_passes_n_plus_one_refused(keys):
+    env = Env(keys, now=WINDOW_START + 12.5)  # N = 10
+    for i in range(10):
+        assert env.ask().status_code == 200, i
+    r = env.ask()
+    assert r.status_code == 429
+    assert r.json() == RATE_BODY
+    assert r.headers["Retry-After"] == "48"  # 47.5 s to the window end, rounded up
+    assert len(env.fake.calls) == 10
+    env.clock.now = WINDOW_START + 60
+    assert env.ask().status_code == 200
+    assert len(env.fake.calls) == 11
+
+
+def test_rate_retry_after_is_at_least_one(keys):
+    env = Env(keys, rate_limit_per_min=1, now=WINDOW_START + 59.5)
+    env.ask()
+    r = env.ask()
+    assert r.status_code == 429
+    assert r.headers["Retry-After"] == "1"
+
+
+def test_rate_limits_are_per_user(keys):
+    env = Env(keys, rate_limit_per_min=2)
+    env.ask("alice")
+    env.ask("alice")
+    assert env.ask("alice").status_code == 429
+    assert env.ask("bob").status_code == 200
+
+
+def test_rate_429_is_not_counted_and_does_not_use_the_window(keys):
+    env = Env(keys, rate_limit_per_min=2)
+    assert [env.ask().status_code for _ in range(5)] == [200, 200, 429, 429, 429]
+    assert env.usage()["requests"] == 2
+    env.clock.now = WINDOW_START + 61
+    assert [env.ask().status_code for _ in range(3)] == [200, 200, 429]
+    assert env.usage()["requests"] == 4
+
+
+def test_rate_limited_422_is_counted_in_the_window(keys):
+    env = Env(keys, rate_limit_per_min=1)
+    assert env.ask(body={"question": "  "}).status_code == 422
+    assert env.ask().status_code == 429
+
+
+def test_my_usage_is_never_rate_limited(keys):
+    env = Env(keys, rate_limit_per_min=1)
+    env.ask()
+    assert env.ask().status_code == 429
+    for _ in range(5):
+        assert env.usage()["requests"] == 1
+
+
+def test_rate_limit_is_checked_before_budget(keys):
+    env = Env(keys, rate_limit_per_min=1, token_budget_per_day=100)
+    assert env.ask().status_code == 200  # now over budget AND at the rate limit
+    r = env.ask()
+    assert r.status_code == 429
+    assert r.json() == RATE_BODY
+
+
+def test_rate_429_does_not_log_the_key(keys, caplog):
+    env = Env(keys, rate_limit_per_min=1)
+    env.ask()
+    with caplog.at_level(logging.DEBUG):
+        r = env.ask()
+    assert r.status_code == 429
+    assert "alice" in caplog.text
+    for key in keys.values():
+        assert key not in caplog.text

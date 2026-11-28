@@ -10,7 +10,8 @@ Every caller has their own key in ORBITRA_API_KEYS (user1:key1,user2:key2), sent
 The app refuses to start when the keys or quota settings are missing or invalid (see quotas.py).
 
 Status codes of POST /ask:
-    200 answer · 401 invalid or missing API key · 429 token budget exhausted (Retry-After, no model call)
+    200 answer · 401 invalid or missing API key
+    429 rate limit exceeded or token budget exhausted (Retry-After, no model call)
     422 invalid question (no model call)
     504 agent hit max_turns · 502 model provider failure · 500 anything else (details in the server log only)
 
@@ -183,14 +184,20 @@ async def authenticated_user(request: Request, api_key: Annotated[str | None, Se
 
 
 async def ask_guard(request: Request, user: Annotated[str, Depends(authenticated_user)]) -> str:
-    """Everything POST /ask checks before the body is validated: auth (401), token budget (429), count.
+    """Everything POST /ask checks before the body is validated: auth (401), rate limit (429),
+    token budget (429), then count the request.
 
     No await between the checks and the count, so they are atomic on the event loop. A 429 is not
-    counted (spec §6); a request that passes is counted even if it then ends in 422/502/504/500.
+    counted and does not use the window (spec §6); a request that passes is counted even if it then
+    ends in 422/502/504/500.
     """
     settings: QuotaSettings = request.app.state.settings
     store: UsageStore = request.app.state.store
     now = request.app.state.clock()
+    retry_after = store.rate_retry_after(user, now, settings.rate_limit_per_min)
+    if retry_after is not None:
+        logger.info("Rate limit exceeded for user %s", user)
+        raise HTTPException(status_code=429, detail="Rate limit exceeded.", headers={"Retry-After": str(retry_after)})
     if store.day_usage(user, now).tokens_used >= settings.token_budget_per_day:
         logger.info("Token budget exhausted for user %s", user)
         raise HTTPException(

@@ -112,11 +112,16 @@ class QuotaSettings:
 
 
 # ---------------------------------------------------------------------------
-# Usage store: in memory, one process. Counters are keyed by (user, UTC day), so a new day starts
-# from zero without any background job. A restart resets everything (spec §3).
+# Usage store: in memory, one process. Counters are keyed by (user, UTC day) and (user, window start),
+# so a new day or window starts from zero without any background job. A restart resets everything (spec §3).
 # ---------------------------------------------------------------------------
 
 _DAY = 86_400
+WINDOW_SECONDS = 60
+
+
+def window_start(now: float) -> float:
+    return math.floor(now / WINDOW_SECONDS) * WINDOW_SECONDS
 
 
 def utc_day(now: float) -> str:
@@ -141,6 +146,7 @@ class DayUsage:
 
 
 class UsageStore(Protocol):
+    def rate_retry_after(self, user: str, now: float, limit: int) -> int | None: ...
     def count_request(self, user: str, now: float) -> None: ...
     def day_usage(self, user: str, now: float) -> DayUsage: ...
     def add_tokens(self, user: str, now: float, input_tokens: int, output_tokens: int) -> None: ...
@@ -151,11 +157,24 @@ class InMemoryUsageStore:
 
     def __init__(self) -> None:
         self._days: dict[tuple[str, str], DayUsage] = {}
+        self._windows: dict[str, tuple[float, int]] = {}  # user -> (window start, requests in it): one per user
+
+    def rate_retry_after(self, user: str, now: float, limit: int) -> int | None:
+        """None when one more request fits in the caller's current window, else Retry-After seconds."""
+        start = window_start(now)
+        seen_start, count = self._windows.get(user, (start, 0))
+        if seen_start != start or count < limit:
+            return None
+        return max(1, math.ceil(start + WINDOW_SECONDS - now))
 
     def _day(self, user: str, now: float) -> DayUsage:
         return self._days.setdefault((user, utc_day(now)), DayUsage())
 
     def count_request(self, user: str, now: float) -> None:
+        """Count one request in the rate window and in the day."""
+        start = window_start(now)
+        seen_start, count = self._windows.get(user, (start, 0))
+        self._windows[user] = (start, count + 1 if seen_start == start else 1)
         self._day(user, now).requests += 1
 
     def day_usage(self, user: str, now: float) -> DayUsage:
