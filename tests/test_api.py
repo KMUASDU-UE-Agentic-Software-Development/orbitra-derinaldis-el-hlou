@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import secrets
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 
@@ -18,6 +19,7 @@ from fastapi.testclient import TestClient
 
 from orbitra.agent import api
 from orbitra.agent.api import API_VERSION, UpstreamError, create_app, default_ask
+from orbitra.agent.quotas import QuotaSettings
 
 TURN_LIMIT_MSG = "The agent did not finish within its turn limit."
 
@@ -49,7 +51,12 @@ class FakeAsk:
 
 
 def client_for(fake) -> TestClient:
-    return TestClient(create_app(fake), raise_server_exceptions=False)
+    # Auth is never disabled: a generated test key with high limits, sent on every request.
+    key = secrets.token_urlsafe(32)
+    settings = QuotaSettings(
+        api_keys={"tester": key}, rate_limit_per_min=10_000, token_budget_per_day=10**12, price_in=0, price_out=0
+    )
+    return TestClient(create_app(fake, settings=settings), headers={"X-API-Key": key}, raise_server_exceptions=False)
 
 
 # ------------------------------------------------------------------ 200 / success
@@ -185,7 +192,7 @@ def test_health_returns_version_without_calling_ask_fn():
     r = client_for(fake).get("/health")
     assert r.status_code == 200
     assert r.json() == {"status": "ok", "version": API_VERSION}
-    assert API_VERSION == "1.1"
+    assert API_VERSION == "1.2"
     assert fake.calls == []
 
 
