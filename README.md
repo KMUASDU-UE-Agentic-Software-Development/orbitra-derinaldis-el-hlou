@@ -253,7 +253,10 @@ The quota limits are listed in [API keys and quotas](#api-keys-and-quotas). The 
   not_found_rate by 20 points. The score depends on `RERANK_MODEL`: recalibrate if the reranker changes.
 - In live runs the gate stayed open on both unanswerable questions (best rerank scores −1.40 and −6.67). The reason
   is that the agent rewrites the query before it searches, so the scores differ from the eval set. The agent still
-  answered "not found" because its prompt tells it to. *Next step:* check −7.5 on real traces before trusting it.
+  answered "not found" because its prompt tells it to. In today's committed evaluation
+  (`eval/results/agent_eval_2026-11-29.jsonl`) the gate did close on the CEO question (Q5), unlike lab 5. Whether
+  it closes therefore depends on how the agent rewrites the query, which changes from run to run.
+  *Next step:* check −7.5 on real traces before trusting it.
 - Rerank scores each chunk on its own, so the second document of a two-document answer can drop out of the top 5
   (multi-document recall@5 1.0 → 0.88).
 - An error code that appears only in a section heading is never matched whole, because the heading has no `ids`
@@ -266,6 +269,9 @@ The quota limits are listed in [API keys and quotas](#api-keys-and-quotas). The 
 - The trace's `mode` comes from `SEARCH_MODE`, not from the backend actually used. Runs with
   `RETRIEVAL_BACKEND=memory` are labelled `hybrid_rerank` and cannot be filtered out. *Next step:* a
   `retrieval_backend` field.
+- In the committed agent evaluation, Q6 took 66.5 s, against 4–14 s for the other questions. Our records have no
+  per-call timing, so we cannot tell whether the cause was an LLM timeout followed by a retry, a slow model
+  response or slow retrieval. *Next step:* a span for each model call and each tool call.
 
 **API**
 - Runs that end in 502 or 504 record 0 tokens. *Next step:* carry partial usage out of `ask()` (spec §9).
