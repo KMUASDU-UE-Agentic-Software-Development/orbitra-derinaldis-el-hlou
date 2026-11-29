@@ -1,0 +1,27 @@
+# AI_LOG — how we used Claude Code, and what we decided
+
+Team: Flavia De Rinaldis · Salma El-Hlou. Tool: Claude Code (Opus), in our repository.
+
+## How we work with the agent
+- `CLAUDE.md` holds the project rules (test/lint commands, every interface goes through `ask()`, tests never call a model, never read `.env`, never edit a test to make it pass, no new dependency without asking).
+- Workflow: spec (`/spec`, written by interview) → plan mode → tests first → evidence (pytest, ruff, a real call when needed) → review in a fresh context → human commit. **A human always pushes** (`git push` is denied to the agent).
+- Permissions: `.env` and `git push` denied; model runs, MCP writes, `git checkout/reset` on ask. We refused to make auto mode the global default; we enable it per session for long routine work only.
+
+## Log — key prompts, accepted / rejected, why
+
+| # | Task | Key prompt (short) | What Claude proposed or did | Our decision and why |
+|---|---|---|---|---|
+| 1 | S6 lab 1 — indexing | "Implement TODO 1.1–1.3 … tests are the spec, keep dynamic strict, plan first" | First bulk load sent 76 chunks in one ~2 MB request → timeout | **Corrected**: batches of 50 docs / 1 MB, 60 s timeout for bulk only. Checked and deleted the two half-loaded indices so they could not become rollback targets. Kept 3 index versions (measured < 1 MB each). (58f1763, dd53acf) |
+| 2 | S6 lab 2 — BM25 | "Implement only TODO 2.1 … tell me where the boosts are set" | Offered to change the mapping (section.ids, stop filter) | **Rejected**: outside TODO 2.1. Kept equal field weights: the only setting that did not lower a measured metric. |
+| 3 | S6 lab 3 — hybrid | "Without reading .env, print the rrf_k the settings actually load" | Found rrf_k = 100 instead of the code default 60 | **Measured** 100 vs 60: identical metrics → kept 60. Kept bbq_hnsw (same quality, less memory). (dd53acf) |
+| 4 | S6 lab 4 — gate | `--calibrate`, then our own rounding | Calibrated threshold −7.0421 | **Corrected our own rounding**: −7.0 cost one answerable question with no gain → chose −7.5 (same 0.80 / 0.05 / 0.87 with margin). **Rejected** amending an unrelated commit's message; recorded the value in the tracked `env.example` instead. (1e564d0) |
+| 5 | S6 lab 5 — telemetry | Teacher's prompt (trace contract, sha256 of the question, best-effort emit) | Added `max_retries=0` (else the 2 s timeout becomes ~8 s) | **Accepted**. Asked that `not_found` doesn't crash when max_turns fires. Kibana then showed the agent still ran on `RETRIEVAL_BACKEND=memory`, `cost_usd ≈ 0` (chat prices unset) and a `mode` field that reflects config, not the backend used — found in real data, not by the (green) tests. (48b75a0) |
+| 6 | Project setup cleanup | Claude Code health check | Turn off the placeholder sync-backlog skill (local setting only), prune 2 outdated CLAUDE.md paragraphs, make auto mode global | **Accepted** the first two (an outdated rule in CLAUDE.md misleads the agent). **Rejected** global auto mode: it applies to every project. (7c9cddf) |
+| 7 | Feature 7 — spec | `/spec` interview | Proposed defaults (keys format, fixed window, daily budget, lifespan startup check) | **Chose** each option with a reason (e.g. lifespan check keeps the `uvicorn …:app` command unchanged, so it doesn't break the teammate's Docker work). Claude found a spec contradiction (version bump vs "no assertion changed"): we accepted changing that one assertion as a **requirement change**. (3894ad3, c4cc037) |
+| 8 | Feature 7 — implementation | Plan in 3 stages, tests first, one commit each | 3 commits, 157 passed + 1 failing pre-existing test | **Verified** the failure was environmental (our local `.env` sets Elasticsearch; with `RETRIEVAL_BACKEND=memory` the full suite passes). Claude reported a second spec contradiction (check order): we aligned the spec with the code. (c4cc037, c65d683, 1fcc703, e2ff487) |
+| 9 | Feature 7 — independent review | New conversation: "review the diff against the spec … don't change anything" | 2 medium, 1 low, 3 nits | **Fixed** the key leak in startup error messages (a swapped `key:user` entry echoed the key) and non-ASCII keys, tests first (9 failures before the fix). **Documented** as known limits: non-JSON body → 422 before auth, header whitespace stripped by uvicorn, midnight split. **Won't fix**: hashing `QuotaSettings`. One old test was replaced because it asserted the behaviour we removed (requirement change). (d5a487d) |
+| 10 | Feature 7 — verification | "Run the tests on main" | Claude reported 91 tests, counted from truncated output | **Rejected the claim and asked for evidence** (`--collect-only`, full summary): 163 collected, 162 passed. Lesson: a number read from partial output is not evidence. |
+| 11 | Submission hardening | Audit against the 10 principles (read-only) | 3 changes: prompt file, client timeout, provider default | **Accepted**, tests first. The moved prompt was checked by sha256 to be identical. One real call confirmed behaviour. Auto mode **blocked** `gh pr create`; we opened the PR by hand instead of widening permissions. (3d5f07c, 8745d72, 9701ba5, PR #3) |
+
+## Salma — Feature 9 (Containers & CI/CD)
+<!-- Salma: add your entries here, same columns. -->
