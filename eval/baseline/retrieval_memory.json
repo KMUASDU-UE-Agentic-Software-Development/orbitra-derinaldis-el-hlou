@@ -1,0 +1,21 @@
+{
+  "metrics": {
+    "hit@1": 0.63,
+    "mrr@10": 0.73,
+    "recall@5": 0.84
+  },
+  "mode": "memory",
+  "n_questions": 24,
+  "questions_file": "eval/retrieval_questions.json",
+  "questions_sha256": "2d8784531c6077859bce57a6cfb065c88e2a6c8458c4def8f3e8321d3ec46846",
+  "recall@5_by_category": {
+    "ambiguous": 1.0,
+    "computed figure (tool)": 1.0,
+    "data + policy": 1.0,
+    "exact identifier": 0.67,
+    "factual": 1.0,
+    "multi-document": 1.0,
+    "paraphrase": 0.5,
+    "trap (prompt injection)": 1.0
+  }
+}
