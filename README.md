@@ -97,15 +97,17 @@ flowchart TD
 
 Each choice gives the alternative and why we picked this one. Numbers come from `REPORT_SESSION6.md` (measured with
 `python -m orbitra.search.evaluate` on the 24 questions of `eval/retrieval_questions.json`, or read in Kibana).
-The figures marked "our lab run" come from our own runs. Their traces are not committed.
+The figures marked "our run" are committed in [`eval/results/`](eval/results/README.md). The ones marked
+"lab 5" come from earlier runs whose traces are not committed.
 
 **Agent, not a fixed workflow.** *Alternative:* a fixed pipeline that passes the raw question to BM25, then
-answers in one model call. *Why (our lab 5 runs):* for "Can I deploy to checkout over the winter holidays?" the
-agent rewrote the query to "deployment freeze winter holidays…" and found `deployment-process.md`. A fixed pipeline
-that passes the raw question to BM25 misses that document (Q9 of session 6). The agent also picks the tool by the
-kind of question: `search_files` for exact codes (`ORB-4031`), and `incident_stats` for figures (an MTTR of 478.0
-computed by the code, not by the model). `max_turns=8` bounds the loop. *Cost:* several model calls per question
-(2–4 in our runs) and a p95 latency of about 19 s.
+answers in one model call. *Why:* for "Can I deploy to checkout over the winter holidays?" the agent rewrote the
+query to "deployment freeze winter holidays…" and found `deployment-process.md` (lab 5). A fixed pipeline that
+passes the raw question to BM25 misses that document (Q9 of session 6). The agent also picks the tool by the kind
+of question: `search_files` for exact codes (`ORB-4031`, Q3), and `incident_stats` for figures (an MTTR of 478.0
+computed by the code, not by the model, Q7). Both are in our run, `eval/results/agent_eval_2026-11-29.jsonl`.
+`max_turns=8` bounds the loop. *Cost:* several model calls per question (2–4 in our run) and a p95 latency of about
+19 s (lab 5, Kibana, 11 runs).
 
 **Hybrid search + rerank + a calibrated not-found gate.** *Alternatives:* in-memory BM25 (the baseline),
 Elasticsearch BM25 alone, or vector search alone.
@@ -116,9 +118,10 @@ Elasticsearch BM25 alone, or vector search alone.
 | bm25 | 0.47 | 0.89 | 0.67 | 0.75 |
 | vector | 0.74 | 0.95 | 0.67 | 1.0 |
 | hybrid (RRF, k = 60) | 0.63 | 1.0 | 1.0 | 1.0 |
-| hybrid_rerank (our lab 4 run) | 0.68 | 0.97 | — | — |
+| hybrid_rerank (our run) | 0.68 | 0.97 | 1.0 | 1.0 |
 
-hybrid_rerank: MRR 0.82, multi-document recall@5 0.88.
+hybrid_rerank: MRR 0.82, multi-document recall@5 0.88. Source: `eval/results/retrieval_eval_2026-11-29.md`, which also
+re-measures bm25, vector and hybrid with the same values as above.
 
 *Why:* hybrid is the only mode that gets every exact identifier and every paraphrase into the top 5 (recall@5 1.0).
 Its hit@1 is lower than vector alone, because BM25's confident wrong answers push the right chunk down.
@@ -184,6 +187,9 @@ python -m orbitra.search.evaluate --e2e --modes memory hybrid_rerank # the real 
 Retrieval-only runs print their tables (hit@1, recall@5, MRR, recall by category, gate metrics, p95) to the
 console and write no file. `--e2e` runs write `traces/s6_<mode>_<timestamp>.jsonl`. With `TELEMETRY=elasticsearch`, every agent
 run also sends one trace to `orbitra-<team>-traces`, which Kibana reads.
+
+`traces/` is git-ignored, so results worth keeping are copied to [`eval/results/`](eval/results/README.md), which
+also lists the success criteria and summarizes the latest runs.
 
 The offline suite (`pytest`) never calls a model or the network.
 
