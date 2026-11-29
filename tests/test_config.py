@@ -57,3 +57,16 @@ def test_invalid_max_retries_is_refused(openai_provider, monkeypatch, value):
     monkeypatch.setenv("LLM_MAX_RETRIES", value)
     with pytest.raises(RuntimeError, match="LLM_MAX_RETRIES"):
         config.get_client()
+
+
+def test_default_provider_is_the_course_proxy(monkeypatch):
+    monkeypatch.delenv("LLM_PROVIDER", raising=False)
+    assert config.DEFAULT_PROVIDER == "openai"
+    assert config._provider() == "openai"
+
+
+def test_default_provider_matches_env_example():
+    # .env.example (never .env) is the documented setup: the code default must agree with it
+    lines = (config.LAB_ROOT / ".env.example").read_text(encoding="utf-8").splitlines()
+    values = [line.split("=", 1)[1].strip() for line in lines if line.startswith("LLM_PROVIDER=")]
+    assert values == [config.DEFAULT_PROVIDER]
