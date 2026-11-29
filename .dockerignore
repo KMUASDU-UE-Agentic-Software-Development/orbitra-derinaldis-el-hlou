@@ -1,0 +1,16 @@
+# Allowlist: ignore everything, then re-include only what the API needs at runtime.
+# Keeps .env, .git, .venv, traces/, certs/, credentials and reports out of the build context.
+*
+
+!requirements.txt
+!orbitra/
+!docs/
+!data/incidents.sample.json
+
+# Never ship caches or local data, even inside re-included folders.
+**/__pycache__
+**/*.pyc
+**/.env
+**/*.db
+orbitra/**/env.example
+orbitra/**/CLAUDE.md
