@@ -28,6 +28,7 @@ Modules are always run with `python -m orbitra.agent.<module>` (relative imports
   `orbitra/agent/step2_agents_sdk.py` (OpenAI Agents SDK, `MAX_TURNS=8`; `ask()` returns `None` when
   max_turns fires). `POST /ask` in `api.py` is a thin wrapper over it. Do not duplicate agent logic
   elsewhere. `step1_manual_loop.py` is a teaching version of the same loop, not used by other modules.
+- **System prompt:** `orbitra/agent/prompts/system.md`, loaded at import by `step2`; bump `PROMPT_VERSION` on every edit.
 - **Tools are plain functions** in `tools.py` (no LLM code). `step2` wraps them with `@function_tool`.
   Rules: read-only, confined to `docs/`, compact output, errors returned as strings (not raised).
   Figures come from code (`incident_stats` → `stats_adapter.py`), never from the model.
