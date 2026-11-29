@@ -1,0 +1,76 @@
+# Feature 9 (specs/containers-ci-cd.md): lint, tests, offline retrieval-eval gate, Docker smoke.
+# Zero model calls, zero tokens, no GitHub Secret: nothing here talks to an LLM, embeddings or Elasticsearch.
+name: CI
+
+on: push
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Lint (ruff, incl. bandit S rules)
+        run: ruff check .
+
+      - name: Tests (offline, sockets blocked by tests/conftest.py)
+        run: pytest
+
+      - name: Retrieval eval gate (memory mode, offline)
+        env:
+          RETRIEVAL_BACKEND: memory
+        run: python -m ci.eval_gate
+
+  docker:
+    needs: checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build -t orbitra-api .
+
+      - name: Start container with a throwaway key
+        # The key protects nothing: random bytes, hashed, masked, never printed or stored.
+        run: |
+          KEY_HASH=$(python3 -c "import hashlib, os; print(hashlib.sha256(os.urandom(32)).hexdigest())")
+          echo "::add-mask::$KEY_HASH"
+          docker run -d --name orbitra-api -p 127.0.0.1:8000:8000 \
+            -e ORBITRA_API_KEYS="ci:$KEY_HASH" orbitra-api
+
+      - name: Wait for GET /health = 200 (60 s max)
+        run: |
+          for i in $(seq 1 60); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/health || true)
+            if [ "$code" = "200" ]; then
+              echo "/health returned 200 after ${i}s"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "/health did not return 200 within 60 s (last code: $code)"
+          exit 1
+
+      - name: Container logs (on failure)
+        if: failure()
+        run: docker logs orbitra-api || true
+
+      - name: Stop container
+        if: always()
+        run: docker rm -f orbitra-api || true
