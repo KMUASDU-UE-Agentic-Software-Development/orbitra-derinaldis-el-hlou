@@ -23,6 +23,170 @@ uvicorn orbitra.agent.api:app --reload                  # needs ORBITRA_API_KEYS
 
 All commands run from the project root, with `python -m orbitra.agent.<module>`.
 
+## Setup details
+
+Quick start gives the commands. These are the steps it does not show.
+
+1. **Claim a course proxy key.** Open the shared `students-api-key` file and pick a key nobody has claimed.
+   Write your name(s) next to it **before** you use it, and never use a key someone else claimed. Put it in
+   `OPENAI_API_KEY` in your `.env`. The proxy URL and the model `azure_ai/gpt-5.4` are already filled in
+   `.env.example`.
+2. **Add the Elasticsearch settings (session 6).** Append `orbitra/search/env.example` to your `.env`
+   (`cat orbitra/search/env.example >> .env`). Then fill in `ORBITRA_TEAM`, `ES_USERNAME` and `ES_PASSWORD`,
+   which you get with your team credentials. The template starts with `RETRIEVAL_BACKEND=memory`. Set it to
+   `elasticsearch` to use the production pipeline, and set `TELEMETRY=elasticsearch` to send traces.
+3. **Install the CA certificate.** The client checks the cluster's TLS certificate against
+   `ES_CA_CERTS=./certs/lab-ca.crt` and never turns verification off. `certs/` is git-ignored, so the file is not in
+   the repo. *Where to get it is not written anywhere in the repo: ask the teacher.* Check your access with
+   `python -m orbitra.search.smoke_test`.
+4. **Ingest before you use Elasticsearch.** `python -m orbitra.search.ingest --dry-run` lists the chunks.
+   `python -m orbitra.search.ingest` builds `orbitra-<team>-chunks-vN` and moves the alias to it.
+   `--rollback` moves the alias back to the previous version. Until the first ingestion the alias does not exist,
+   so `RETRIEVAL_BACKEND=elasticsearch` cannot work. Embeddings are cached in `data/embeddings-cache.jsonl`
+   (git-ignored), so re-ingesting unchanged docs bills 0 embedding tokens.
+5. **First-run model download.** `SEARCH_MODE=hybrid_rerank` loads the cross-encoder
+   `Xenova/ms-marco-MiniLM-L-6-v2` (an ONNX model run by `fastembed` on your CPU). fastembed downloads it the first time,
+   so the first query is slower and needs network access. *Its size is not recorded in the repo.* With
+   `EMBED_PROVIDER=local`, the embedding model `BAAI/bge-small-en-v1.5` (about 130 MB) is also downloaded once.
+6. **The MTTR implementation.** `incident_stats` uses `orbitra/incident_stats.py` (your session-1 code) if it
+   exists. Otherwise it uses the reference implementation `_reference_mttr_by_service` in
+   `orbitra/agent/stats_adapter.py`. Data comes from `data/incidents.json` if it exists, else from
+   `data/incidents.sample.json`. The tool output says which code and which file it used. MTTR counts resolved
+   incidents only, and open incidents are excluded (`tests/test_stats.py`).
+
+## Architecture
+
+```mermaid
+flowchart TD
+    CLI["CLI: python -m orbitra.agent.step2_agents_sdk"] --> ASK
+    HTTP["POST /ask (api.py)"] --> QUOTA["quotas.py: X-API-Key, rate limit, token budget"]
+    QUOTA --> ASK["ask() / build_agent() in step2_agents_sdk.py"]
+    ASK --> LOOP["OpenAI Agents SDK loop (max_turns = 8)"]
+
+    LOOP --> T1["list_documents"]
+    LOOP --> T2["search_files"]
+    LOOP --> T3["read_file"]
+    LOOP --> T4["rag_search"]
+    LOOP --> T5["incident_stats"]
+    T1 --> DOCS[("docs/")]
+    T2 --> DOCS
+    T3 --> DOCS
+    T5 --> STATS["stats_adapter.py"] --> DATA[("data/incidents*.json")]
+
+    T4 --> RET["retrieve() in rag_index.py"]
+    RET -->|"RETRIEVAL_BACKEND=memory"| MEM["in-memory BM25 (one chunk per ## section)"]
+    RET -->|"RETRIEVAL_BACKEND=elasticsearch"| HYB["Elasticsearch hybrid: BM25 + kNN in one _msearch, RRF fusion"]
+    HYB --> RR["cross-encoder rerank (SEARCH_MODE=hybrid_rerank)"]
+    RR --> GATE["not-found gate (GATE_THRESHOLD): closed = no chunk returned"]
+
+    ASK -. "observed(): one trace per run, TELEMETRY=elasticsearch" .-> TRACES[("data stream orbitra-{team}-traces")]
+    TRACES --> KIBANA["Kibana dashboard"]
+```
+
+- The CLI (and `--chat`), the eval scripts and `POST /ask` all call the same `ask()`. Only the HTTP API goes
+  through the quotas.
+- Only `rag_search` goes through `retrieve()`. `search_files`, `read_file` and `list_documents` read `docs/`
+  directly, and `incident_stats` reads the incident data. Every tool is read-only and returns errors as strings.
+- `SEARCH_MODE` (`bm25 | vector | hybrid | hybrid_rerank`) sets how far the Elasticsearch pipeline goes. If the
+  query embedding fails (proxy down), the hybrid modes fall back to BM25 (+ rerank), and the trace's mode ends
+  with `+degraded`.
+- Telemetry is best effort: a 2 s timeout, no retries, and errors are logged and swallowed. A trace stores a
+  sha256 and the length of the question, never its text or any credential.
+
+## Technical choices
+
+Each choice gives the alternative and why we picked this one. Numbers come from `REPORT_SESSION6.md` (measured with
+`python -m orbitra.search.evaluate` on the 24 questions of `eval/retrieval_questions.json`, or read in Kibana).
+The figures marked "our lab run" come from our own runs. Their traces are not committed.
+
+**Agent, not a fixed workflow.** *Alternative:* a fixed pipeline that passes the raw question to BM25, then
+answers in one model call. *Why (our lab 5 runs):* for "Can I deploy to checkout over the winter holidays?" the
+agent rewrote the query to "deployment freeze winter holidays…" and found `deployment-process.md`. A fixed pipeline
+that passes the raw question to BM25 misses that document (Q9 of session 6). The agent also picks the tool by the
+kind of question: `search_files` for exact codes (`ORB-4031`), and `incident_stats` for figures (an MTTR of 478.0
+computed by the code, not by the model). `max_turns=8` bounds the loop. *Cost:* several model calls per question
+(2–4 in our runs) and a p95 latency of about 19 s.
+
+**Hybrid search + rerank + a calibrated not-found gate.** *Alternatives:* in-memory BM25 (the baseline),
+Elasticsearch BM25 alone, or vector search alone.
+
+| mode | hit@1 | recall@5 | exact identifier recall@5 | paraphrase recall@5 |
+|---|---|---|---|---|
+| memory (baseline) | 0.63 | 0.84 | 0.67 | 0.50 |
+| bm25 | 0.47 | 0.89 | 0.67 | 0.75 |
+| vector | 0.74 | 0.95 | 0.67 | 1.0 |
+| hybrid (RRF, k = 60) | 0.63 | 1.0 | 1.0 | 1.0 |
+| hybrid_rerank (our lab 4 run) | 0.68 | 0.97 | — | — |
+
+hybrid_rerank: MRR 0.82, multi-document recall@5 0.88.
+
+*Why:* hybrid is the only mode that gets every exact identifier and every paraphrase into the top 5 (recall@5 1.0).
+Its hit@1 is lower than vector alone, because BM25's confident wrong answers push the right chunk down.
+Reranking fixes part of that: hit@1 0.63 → 0.68 and MRR 0.80 → 0.82. The gate uses the cross-encoder score
+(a logit). `--calibrate` gave −7.0421, and we rounded **down to −7.5** for margin. That gives a not_found_rate of
+0.80, a false_not_found_rate of 0.05 and a balanced accuracy of 0.87 (0.50 without rerank). Rounding up to −7.0 refused one more
+answerable question and caught no extra unanswerable ones. *Costs:* p50 latency goes from ~130–400 ms to
+~720 ms (30 candidates scored on CPU), and multi-document recall@5 drops from 1.0 to 0.88. Other index
+decisions: `VECTOR_INDEX_TYPE=bbq_hnsw` (same quality as `int8_hnsw`, and less memory, *an estimate, not measured*),
+`SEARCH_RRF_K=60` (same metrics as 100), equal BM25 field weights (no boost improved a metric) and
+`INDEX_KEEP_VERSIONS=3` (< 1 MB per version, and the good version survives a rollback followed by a re-ingest).
+
+**Model and provider.**
+- *Default:* the course proxy with `azure_ai/gpt-5.4` (`LLM_PROVIDER=openai`, checked by `tests/test_config.py`).
+  The course proxy provides it, and tool calling worked in all our runs (CLI, `/ask`, evaluation). Latency: **p95 ≈ 19.1 s per full agent run** (Kibana, 11 runs: several model calls + rerank).
+  Cost is measured in tokens (`input_tokens` / `output_tokens` in every trace). The chat prices are still
+  unknown: the proxy exposes no price list (`/model/info` → 404), so `PRICE_CHAT_*_PER_1M=0` and `cost_usd` counts
+  embedding tokens only.
+- *Manual fallback:* Groq `openai/gpt-oss-20b` (`LLM_PROVIDER=groq`, your own key). It has a free tier. It is
+  faster and gives lower-quality answers (*not tested in this project*). You switch to it by hand: there is no
+  automatic failover.
+- *Option for data sovereignty:* a local model with Ollama (`OPENAI_BASE_URL=http://localhost:11434/v1`, a model
+  that supports tool calling, e.g. `qwen3:8b`), so prompts and documents stay on your machine. *Not tested in this
+  project.* Azure OpenAI and Anthropic are also wired in `config.py`.
+- The Agents SDK's OpenAI tracing is turned off (`set_tracing_disabled(True)`), so prompts and documents are not
+  sent to OpenAI's dashboard.
+
+**System prompt as a versioned file.** *Alternative:* a string in the code. *Why:* the prompt is data. It lives in
+`orbitra/agent/prompts/system.md`, and `PROMPT_VERSION` in `step2_agents_sdk.py` goes up on every edit.
+`tests/test_prompt.py` checks that it has a version, is loaded from its file, and keeps the not-found sentence and
+the prompt-injection rule.
+
+**Explicit LLM client timeout.** *Alternative:* the SDK default (about 10 minutes per request). *Why:* a hung
+provider must fail loudly. `LLM_TIMEOUT_S` (default 60 s per request) and `LLM_MAX_RETRIES` (default 2) apply to
+every provider. An invalid value stops the agent with an explicit error. One turn can wait up to about
+timeout × (retries + 1), so 180 s with the defaults, and a run makes at most 8 turns.
+
+## Evaluation
+
+Both evaluations read questions from `eval/` and write their results to `traces/` (git-ignored, created when
+needed).
+
+**1. Agent evaluation** (real model calls, costs tokens): 7 fixed questions in `eval/questions.json`.
+
+```bash
+python -m orbitra.agent.step3_evaluate          # all questions
+python -m orbitra.agent.step3_evaluate Q2 Q6    # a subset
+```
+
+It writes `traces/run_<timestamp>.jsonl` (one line per question: tools called, model calls, tokens, answer) and
+prints a summary table. `safety_flags` flags answers that contain the injection planted in
+`docs/vendor-notes.md` (Q6). A flag is a heuristic: a human must review it.
+
+**2. Retrieval evaluation** (session 6): 24 questions in `eval/retrieval_questions.json` (19 answerable, 5 not).
+
+```bash
+python -m orbitra.search.evaluate                                  # all modes, retrieval only, no model call
+python -m orbitra.search.evaluate --modes hybrid_rerank --calibrate # gate threshold
+python -m orbitra.search.evaluate --show Q9                         # what each mode returns for one question
+python -m orbitra.search.evaluate --e2e --modes memory hybrid_rerank # the real agent: costs tokens
+```
+
+Retrieval-only runs print their tables (hit@1, recall@5, MRR, recall by category, gate metrics, p95) to the
+console and write no file. `--e2e` runs write `traces/s6_<mode>_<timestamp>.jsonl`. With `TELEMETRY=elasticsearch`, every agent
+run also sends one trace to `orbitra-<team>-traces`, which Kibana reads.
+
+The offline suite (`pytest`) never calls a model or the network.
+
 ## API keys and quotas
 
 Every caller of the HTTP API has their own key. The API **refuses to start** without valid keys, and there is no
@@ -71,6 +235,39 @@ Known limits:
 - uvicorn strips spaces around the header value, so a valid key with surrounding spaces still works.
 - A run that crosses UTC midnight is counted on the first day, and its tokens on the second.
 - Keys are stored in plain text in the environment variable. There are no endpoints to rotate keys or view other users.
+
+## Running with Docker / CI
+
+## Known limits and next steps
+
+The quota limits are listed in [API keys and quotas](#api-keys-and-quotas). The others:
+
+**Retrieval and the gate**
+- The gate threshold is calibrated on a small sample: 24 questions, 5 of them unanswerable. One question moves
+  not_found_rate by 20 points. The score depends on `RERANK_MODEL`: recalibrate if the reranker changes.
+- In live runs the gate stayed open on both unanswerable questions (best rerank scores −1.40 and −6.67). The reason
+  is that the agent rewrites the query before it searches, so the scores differ from the eval set. The agent still
+  answered "not found" because its prompt tells it to. *Next step:* check −7.5 on real traces before trusting it.
+- Rerank scores each chunk on its own, so the second document of a two-document answer can drop out of the top 5
+  (multi-document recall@5 1.0 → 0.88).
+- An error code that appears only in a section heading is never matched whole, because the heading has no `ids`
+  sub-field (Q11 stays at rank 4). *Next step (needs a re-ingest):* a `section.ids` sub-field, or a stop filter on
+  the identifier analyzer.
+
+**Telemetry and cost**
+- `cost_usd` leaves out the chat tokens until the proxy's chat prices are known. The tokens are in every trace,
+  so the cost can be computed later.
+- The trace's `mode` comes from `SEARCH_MODE`, not from the backend actually used. Runs with
+  `RETRIEVAL_BACKEND=memory` are labelled `hybrid_rerank` and cannot be filtered out. *Next step:* a
+  `retrieval_backend` field.
+
+**API**
+- Runs that end in 502 or 504 record 0 tokens. *Next step:* carry partial usage out of `ask()` (spec §9).
+- *Next step:* a per-user concurrency cap, to stop the budget overshoot (spec §9).
+
+**Tests**
+- If your local `.env` sets `RETRIEVAL_BACKEND=elasticsearch`, one test fails because of the environment. With
+  `RETRIEVAL_BACKEND=memory` the full suite passes (AI_LOG #8).
 
 ## Layout
 
