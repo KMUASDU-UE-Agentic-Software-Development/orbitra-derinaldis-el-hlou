@@ -137,9 +137,9 @@ decisions: `VECTOR_INDEX_TYPE=bbq_hnsw` (same quality as `int8_hnsw`, and less m
 **Model and provider.**
 - *Default:* the course proxy with `azure_ai/gpt-5.4` (`LLM_PROVIDER=openai`, checked by `tests/test_config.py`).
   The course proxy provides it, and tool calling worked in all our runs (CLI, `/ask`, evaluation). Latency: **p95 ≈ 19.1 s per full agent run** (Kibana, 11 runs: several model calls + rerank).
-  Cost is measured in tokens (`input_tokens` / `output_tokens` in every trace). The chat prices are still
-  unknown: the proxy exposes no price list (`/model/info` → 404), so `PRICE_CHAT_*_PER_1M=0` and `cost_usd` counts
-  embedding tokens only.
+  Cost is measured in tokens (`input_tokens` / `output_tokens` in every trace). The course proxy's chat prices
+  are 2.5 USD (input) / 15 USD (output) per 1M tokens: with `PRICE_CHAT_IN_PER_1M=2.5` and `PRICE_CHAT_OUT_PER_1M=15`,
+  `cost_usd` includes the chat tokens.
 - *Manual fallback:* Groq `openai/gpt-oss-20b` (`LLM_PROVIDER=groq`, your own key). It has a free tier. It is
   faster and gives lower-quality answers (*not tested in this project*). You switch to it by hand: there is no
   automatic failover.
@@ -198,12 +198,12 @@ The offline suite (`pytest`) never calls a model or the network.
 Every caller of the HTTP API has their own key. The API **refuses to start** without valid keys, and there is no
 default key. Spec: `specs/per-user-quotas-api-keys.md`.
 
-`ORBITRA_API_KEYS` is a comma-separated list of `user:key` pairs. A user id is 1–64 characters from `[A-Za-z0-9_-]`.
-A key has at least 32 characters, is ASCII only, and has no comma or whitespace. User ids and keys must be unique.
-Generate each key yourself:
+`ORBITRA_API_KEYS` is a comma-separated list of `user:<sha256 hex of the key>` pairs: only the hash is stored, never the key. A user id is 1–64 characters from `[A-Za-z0-9_-]`.
+A hash is exactly 64 lowercase hex characters, so a plaintext key is refused at startup. User ids and hashes must be unique.
+Generate each key and its hash yourself (send the key in `X-API-Key`, put the hash in `ORBITRA_API_KEYS`):
 
 ```bash
-python -c "import secrets; print(secrets.token_hex(32))"
+python -c "import hashlib, secrets; k = secrets.token_urlsafe(32); print('key  (X-API-Key):', k); print('hash (ORBITRA_API_KEYS):', hashlib.sha256(k.encode()).hexdigest())"
 ```
 
 Put the variable in your shell or in your own `.env`, which is git-ignored. Never write a key value in a tracked file:
@@ -215,7 +215,7 @@ Optional settings (an empty or unset value uses the default; an invalid one stop
 |---|---|---|
 | `ORBITRA_RATE_LIMIT_PER_MIN` | `10` | `POST /ask` calls per user per fixed 60 s window |
 | `ORBITRA_TOKEN_BUDGET_PER_DAY` | `50000` | input + output model tokens per user per UTC day |
-| `PRICE_CHAT_IN_PER_1M`, `PRICE_CHAT_OUT_PER_1M` | `0` | USD per 1M tokens, used for `cost_usd` in `/my-usage` |
+| `PRICE_CHAT_IN_PER_1M`, `PRICE_CHAT_OUT_PER_1M` | `0` | USD per 1M tokens, used for `cost_usd` in `/my-usage` (course proxy: `2.5` / `15`) |
 
 Send your key in the `X-API-Key` header (here it comes from a shell variable, `ORBITRA_KEY`, that you set yourself):
 
@@ -240,7 +240,7 @@ Known limits:
 - A body that is not valid JSON gets `422` before the key is checked, and it is not counted.
 - uvicorn strips spaces around the header value, so a valid key with surrounding spaces still works.
 - A run that crosses UTC midnight is counted on the first day, and its tokens on the second.
-- Keys are stored in plain text in the environment variable. There are no endpoints to rotate keys or view other users.
+- Only SHA-256 hashes of the keys are stored. There are no endpoints to rotate keys or view other users.
 
 ## Running with Docker / CI
 
@@ -264,8 +264,8 @@ The quota limits are listed in [API keys and quotas](#api-keys-and-quotas). The 
   the identifier analyzer.
 
 **Telemetry and cost**
-- `cost_usd` leaves out the chat tokens until the proxy's chat prices are known. The tokens are in every trace,
-  so the cost can be computed later.
+- `cost_usd` now includes the chat tokens, at the course proxy prices (`PRICE_CHAT_IN_PER_1M=2.5`,
+  `PRICE_CHAT_OUT_PER_1M=15`). With the prices unset (default `0`) it counts embedding tokens only.
 - The trace's `mode` comes from `SEARCH_MODE`, not from the backend actually used. Runs with
   `RETRIEVAL_BACKEND=memory` are labelled `hybrid_rerank` and cannot be filtered out. *Next step:* a
   `retrieval_backend` field.

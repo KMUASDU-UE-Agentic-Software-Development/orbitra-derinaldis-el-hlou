@@ -1,11 +1,14 @@
 """Offline tests for per-user API keys and quotas (spec: specs/per-user-quotas-api-keys.md).
 
-Keys are generated per test run (secrets.token_urlsafe), never hard-coded. Auth is never disabled:
-every test configures keys through QuotaSettings and sends X-API-Key. No real model call.
+Keys are generated per test run (secrets.token_urlsafe), never hard-coded. The config only ever holds
+their SHA-256 hashes (key_hash). Auth is never disabled: every test configures hashes through QuotaSettings
+and sends the key in X-API-Key. No real model call.
 """
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import logging
 import secrets
 from dataclasses import dataclass, field
@@ -56,6 +59,19 @@ def new_key() -> str:
     return secrets.token_urlsafe(32)
 
 
+def key_hash(key: str) -> str:
+    """What ORBITRA_API_KEYS stores for a key: the sha256 hex digest of its UTF-8 bytes."""
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+
+def hashes_of(keys: dict[str, str]) -> dict[str, str]:
+    return {user: key_hash(key) for user, key in keys.items()}
+
+
+def env_value(keys: dict[str, str]) -> str:
+    return ",".join(f"{user}:{digest}" for user, digest in hashes_of(keys).items())
+
+
 @pytest.fixture
 def keys() -> dict[str, str]:
     return {"alice": new_key(), "bob": new_key()}
@@ -64,7 +80,7 @@ def keys() -> dict[str, str]:
 def make_settings(keys: dict[str, str], **overrides) -> QuotaSettings:
     values = {"rate_limit_per_min": 10, "token_budget_per_day": 50_000, "price_in": 0.0, "price_out": 0.0}
     values.update(overrides)
-    return QuotaSettings(api_keys=dict(keys), **values)
+    return QuotaSettings(api_keys=hashes_of(keys), **values)
 
 
 def client(fake, settings: QuotaSettings, **app_kwargs) -> TestClient:
@@ -81,13 +97,13 @@ def clean_env(monkeypatch):
 # ------------------------------------------------------------------ parse_api_keys
 
 
-def test_parse_api_keys_valid_strips_items_and_splits_on_first_colon():
-    k1, k2 = new_key(), "a:b:" + "x" * 40
-    parsed = parse_api_keys(f"  alice:{k1} ,\tbob_2-x:{k2}  ")
-    assert parsed == {"alice": k1, "bob_2-x": k2}
+def test_parse_api_keys_valid_strips_items():
+    h1, h2 = key_hash(new_key()), key_hash(new_key())
+    parsed = parse_api_keys(f"  alice:{h1} ,\tbob_2-x:{h2}  ")
+    assert parsed == {"alice": h1, "bob_2-x": h2}
 
 
-SECRET = "s3cr3t-" + "k" * 40  # obviously fake, lives only in tests/
+HASH = key_hash("obviously-fake-test-key")  # lives only in tests/
 
 
 @pytest.mark.parametrize(
@@ -97,23 +113,27 @@ SECRET = "s3cr3t-" + "k" * 40  # obviously fake, lives only in tests/
         "",
         "   ",
         ",,",
-        SECRET,  # no ':' at all (a bare key pasted by mistake)
-        f":{SECRET}",  # empty user
-        "alice:",  # empty key
-        "alice:" + SECRET[:31],  # 31 chars
-        f"alice:{SECRET[:20]} {SECRET[20:]}",  # whitespace inside the key
-        f"al ice:{SECRET}",  # invalid user id
-        f"al@ice:{SECRET}",
-        f"{'u' * 65}:{SECRET}",  # user id too long
-        f"alice:{SECRET},alice:{SECRET}x",  # duplicate user
-        f"alice:{SECRET},bob:{SECRET}",  # duplicate key
-        f"{SECRET}:alice",  # swapped order: the key is in the user position and matches the user-id pattern
-        f"alice:{SECRET}é",  # non-ASCII key
+        HASH,  # no ':' at all (a bare hash pasted by mistake)
+        f":{HASH}",  # empty user
+        "alice:",  # empty value
+        "alice:" + HASH[:63],  # 63 chars
+        "alice:" + HASH + "0",  # 65 chars
+        "alice:" + HASH.upper(),  # uppercase hex
+        "alice:" + HASH[:63] + "g",  # non-hex character
+        f"alice:{HASH[:20]} {HASH[21:]}",  # whitespace inside
+        f"alice:{HASH[:20]}:{HASH[21:]}",  # ':' inside the value
+        f"al ice:{HASH}",  # invalid user id
+        f"al@ice:{HASH}",
+        f"{'u' * 65}:{HASH}",  # user id too long
+        f"alice:{HASH},alice:{key_hash('other')}",  # duplicate user
+        f"alice:{HASH},bob:{HASH}",  # duplicate hash (same key twice)
+        f"{HASH}:alice",  # swapped order: the hash is in the user position and matches the user-id pattern
+        f"alice:{HASH[:63]}é",  # non-ASCII
     ],
     ids=[
-        "unset", "empty", "blank", "only-commas", "no-colon", "empty-user", "empty-key", "short-key",
-        "key-with-space", "user-with-space", "user-bad-char", "user-too-long", "dup-user", "dup-key",
-        "swapped-key-user", "non-ascii-key",
+        "unset", "empty", "blank", "only-commas", "no-colon", "empty-user", "empty-value", "63-chars",
+        "65-chars", "uppercase-hex", "non-hex", "value-with-space", "value-with-colon", "user-with-space",
+        "user-bad-char", "user-too-long", "dup-user", "dup-hash", "swapped-hash-user", "non-ascii",
     ],
 )
 def test_parse_api_keys_invalid(raw):
@@ -121,42 +141,55 @@ def test_parse_api_keys_invalid(raw):
         parse_api_keys(raw)
     message = str(info.value)
     assert "ORBITRA_API_KEYS" in message
-    for fragment in (SECRET, SECRET[:20], SECRET[20:], SECRET[:31]):
+    for fragment in (HASH, HASH[:20], HASH[21:], HASH[:63], HASH.upper()):
         assert fragment not in message
     assert "alice" not in message  # the user part of an entry is never echoed either
 
 
-def test_swapped_generated_key_is_not_echoed():
-    key = secrets.token_hex(32)  # 64 chars of [0-9a-f]: a valid-looking user id
-    with pytest.raises(ValueError, match="entry #1") as info:
-        parse_api_keys(f"{key}:alice")
+def test_plaintext_key_in_config_is_rejected():
+    key = new_key()
+    with pytest.raises(ValueError, match=r"entry #1: not a SHA-256 hex digest") as info:
+        parse_api_keys(f"alice:{key}")
     assert key not in str(info.value)
+    assert key_hash(key) not in str(info.value)
+
+
+def test_plaintext_key_in_env_refuses_startup(clean_env, keys):
+    clean_env.setenv("ORBITRA_API_KEYS", f"alice:{keys['alice']}")
+    fake = FakeAsk()
+    with pytest.raises(ValueError, match=r"ORBITRA_API_KEYS: entry #1") as info:
+        with TestClient(create_app(fake)):
+            pass
+    assert keys["alice"] not in str(info.value)
+    assert fake.calls == []
+
+
+def test_swapped_hash_is_not_echoed():
+    digest = key_hash(new_key())  # 64 chars of [0-9a-f]: a valid-looking user id
+    with pytest.raises(ValueError, match="entry #1") as info:
+        parse_api_keys(f"{digest}:alice")
+    assert digest not in str(info.value)
 
 
 def test_error_message_names_the_entry_position_not_the_user():
-    with pytest.raises(ValueError, match=r"entry #2: key is shorter than 32") as info:
-        parse_api_keys(f"alice:{SECRET},bob:{SECRET[:10]}")
+    with pytest.raises(ValueError, match=r"entry #2: not a SHA-256 hex digest") as info:
+        parse_api_keys(f"alice:{HASH},bob:{HASH[:10]}")
     assert "bob" not in str(info.value)
-    assert SECRET[:10] not in str(info.value)
-
-
-def test_non_ascii_key_is_rejected():
-    with pytest.raises(ValueError, match=r"entry #1: key contains non-ASCII characters"):
-        parse_api_keys("alice:" + "é" * 40)
+    assert HASH[:10] not in str(info.value)
 
 
 # ------------------------------------------------------------------ QuotaSettings.from_env
 
 
 def test_from_env_defaults(clean_env, keys):
-    clean_env.setenv("ORBITRA_API_KEYS", ",".join(f"{u}:{k}" for u, k in keys.items()))
+    clean_env.setenv("ORBITRA_API_KEYS", env_value(keys))
     s = QuotaSettings.from_env()
-    assert s.api_keys == keys
+    assert s.api_keys == hashes_of(keys)
     assert (s.rate_limit_per_min, s.token_budget_per_day, s.price_in, s.price_out) == (10, 50_000, 0.0, 0.0)
 
 
 def test_from_env_reads_values(clean_env, keys):
-    clean_env.setenv("ORBITRA_API_KEYS", f"alice:{keys['alice']}")
+    clean_env.setenv("ORBITRA_API_KEYS", f"alice:{key_hash(keys['alice'])}")
     clean_env.setenv("ORBITRA_RATE_LIMIT_PER_MIN", "3")
     clean_env.setenv("ORBITRA_TOKEN_BUDGET_PER_DAY", "1000")
     clean_env.setenv("PRICE_CHAT_IN_PER_1M", "2.5")
@@ -182,7 +215,7 @@ def test_from_env_reads_values(clean_env, keys):
     ],
 )
 def test_from_env_invalid_values(clean_env, keys, name, value):
-    clean_env.setenv("ORBITRA_API_KEYS", f"alice:{keys['alice']}")
+    clean_env.setenv("ORBITRA_API_KEYS", f"alice:{key_hash(keys['alice'])}")
     clean_env.setenv(name, value)
     with pytest.raises(ValueError, match=name) as info:
         QuotaSettings.from_env()
@@ -196,8 +229,9 @@ def test_from_env_missing_keys(clean_env):
 
 def test_repr_hides_keys(keys):
     s = make_settings(keys)
-    assert keys["alice"] not in repr(s)
-    assert keys["bob"] not in repr(s)
+    for key in keys.values():
+        assert key not in repr(s)
+        assert key_hash(key) not in repr(s)
 
 
 # ------------------------------------------------------------------ 401
@@ -217,6 +251,7 @@ def _bad_headers(keys):
         ({"X-API-Key": other_wrong}, "same-length-as-bob"),
         ({"X-API-Key": "clé-ünïcødé".encode()}, "non-ascii-utf8"),
         ({"X-API-Key": b"\xe9\xff" * 20}, "non-ascii-latin1"),
+        ({"X-API-Key": key_hash(alice)}, "stored-hash-sent-as-key"),
     ]
 
 
@@ -244,6 +279,21 @@ def test_right_key_200(keys, user):
     r = client(fake, make_settings(keys)).post("/ask", json={"question": "abc"}, headers={"X-API-Key": keys[user]})
     assert r.status_code == 200
     assert fake.calls == ["abc"]
+
+
+def test_every_stored_hash_is_compared_even_after_a_match(keys, monkeypatch):
+    calls = []
+    real_compare = hmac.compare_digest
+
+    def counting(a, b):
+        calls.append(1)
+        return real_compare(a, b)
+
+    monkeypatch.setattr(api.hmac, "compare_digest", counting)
+    many = {"alice": keys["alice"], **{f"u{i}": new_key() for i in range(4)}}  # alice is the first entry
+    r = client(FakeAsk(), make_settings(many)).post("/ask", json={"question": "abc"}, headers={"X-API-Key": keys["alice"]})
+    assert r.status_code == 200
+    assert len(calls) == len(many)
 
 
 def test_health_needs_no_key(keys):
@@ -275,7 +325,7 @@ def test_startup_refused_without_keys(clean_env):
 
 
 def test_startup_loads_keys_from_env(clean_env, keys):
-    clean_env.setenv("ORBITRA_API_KEYS", f"alice:{keys['alice']}")
+    clean_env.setenv("ORBITRA_API_KEYS", f"alice:{key_hash(keys['alice'])}")
     fake = FakeAsk()
     with TestClient(create_app(fake)) as c:
         assert c.post("/ask", json={"question": "abc"}, headers={"X-API-Key": keys["alice"]}).status_code == 200
@@ -314,8 +364,20 @@ def test_keys_never_logged(keys, caplog, fake, header, status):
         r = client(fake, make_settings(keys)).post("/ask", json={"question": "abc"}, headers={"X-API-Key": sent})
     assert r.status_code == status
     for key in (*keys.values(), sent):
-        assert key not in caplog.text
-        assert key not in r.text
+        for secret in (key, key_hash(key)):
+            assert secret not in caplog.text
+            assert secret not in r.text
+
+
+def test_keys_and_hashes_never_in_success_responses_or_logs(keys, caplog):
+    env = Env(keys)
+    with caplog.at_level(logging.DEBUG):
+        texts = [env.ask().text, env.client.get("/my-usage", headers={"X-API-Key": keys["alice"]}).text]
+    for key in keys.values():
+        for secret in (key, key_hash(key)):
+            assert secret not in caplog.text
+            for text in texts:
+                assert secret not in text
 
 
 # ------------------------------------------------------------------ token budget (fake clock, no sleep)
@@ -535,6 +597,7 @@ def test_budget_429_does_not_log_the_key(keys, caplog):
     assert "alice" in caplog.text  # the user id may be logged
     for key in keys.values():
         assert key not in caplog.text
+        assert key_hash(key) not in caplog.text
 
 
 # ------------------------------------------------------------------ rate limit (fixed 60 s window)
@@ -613,3 +676,4 @@ def test_rate_429_does_not_log_the_key(keys, caplog):
     assert "alice" in caplog.text
     for key in keys.values():
         assert key not in caplog.text
+        assert key_hash(key) not in caplog.text

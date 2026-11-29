@@ -6,7 +6,8 @@ Specs: specs/production-api.md, specs/per-user-quotas-api-keys.md
     GET  /my-usage                   + X-API-Key  ->  the caller's requests, tokens, budget and cost today (UTC)
     GET  /health                     (public)     ->  {"status": "ok", "version": API_VERSION}
 
-Every caller has their own key in ORBITRA_API_KEYS (user1:key1,user2:key2), sent in X-API-Key.
+Every caller has their own key, sent in X-API-Key. ORBITRA_API_KEYS stores only its SHA-256 hash
+(user1:<sha256 hex of key1>,user2:...): the server hashes the incoming key and compares the digests.
 The app refuses to start when the keys or quota settings are missing or invalid (see quotas.py).
 
 Status codes of POST /ask:
@@ -20,7 +21,7 @@ Run (from the project root, with ORBITRA_API_KEYS set in the environment):
     then open http://127.0.0.1:8000/docs
 
 Tests build their own app with a fake agent and explicit settings:
-    app = create_app(ask_fn=my_fake, settings=QuotaSettings(api_keys={...}))
+    app = create_app(ask_fn=my_fake, settings=QuotaSettings(api_keys={user: sha256_hex}))
 
 Already have a FastAPI app in your copilot? Do not start a second one:
     from orbitra.agent.api import router as agent_router
@@ -29,6 +30,7 @@ Already have a FastAPI app in your copilot? Do not start a second one:
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import logging
 import time
@@ -164,11 +166,12 @@ def _settings(request: Request) -> QuotaSettings:
 
 
 def _match_user(settings: QuotaSettings, presented: str) -> str | None:
-    """Constant-time lookup: compares against EVERY key, never stops at the first match."""
-    candidate = presented.encode("utf-8")  # bytes: compare_digest on non-ASCII str would raise
+    """Hash the presented key, then compare in constant time against EVERY stored hash (no early exit)."""
+    # utf-8 bytes: a non-ASCII header value hashes fine and simply matches nothing (401, not 500)
+    candidate = hashlib.sha256(presented.encode("utf-8")).hexdigest().encode("ascii")
     matched = None
-    for user, key in settings.api_keys.items():
-        if hmac.compare_digest(candidate, key.encode("utf-8")):
+    for user, stored in settings.api_keys.items():
+        if hmac.compare_digest(candidate, stored.encode("ascii")):
             matched = user
     return matched
 

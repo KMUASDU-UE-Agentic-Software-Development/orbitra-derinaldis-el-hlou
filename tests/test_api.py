@@ -7,6 +7,7 @@ entry points used by default_ask. No real model call, no network (see conftest.n
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import secrets
 from dataclasses import dataclass, field
@@ -54,7 +55,7 @@ def client_for(fake) -> TestClient:
     # Auth is never disabled: a generated test key with high limits, sent on every request.
     key = secrets.token_urlsafe(32)
     settings = QuotaSettings(
-        api_keys={"tester": key}, rate_limit_per_min=10_000, token_budget_per_day=10**12, price_in=0, price_out=0
+        api_keys={"tester": hashlib.sha256(key.encode("utf-8")).hexdigest()}, rate_limit_per_min=10_000, token_budget_per_day=10**12, price_in=0, price_out=0
     )
     return TestClient(create_app(fake, settings=settings), headers={"X-API-Key": key}, raise_server_exceptions=False)
 

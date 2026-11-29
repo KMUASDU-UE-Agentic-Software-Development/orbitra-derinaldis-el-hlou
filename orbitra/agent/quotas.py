@@ -1,13 +1,14 @@
 """
 quotas.py — per-user API keys and quota settings. Spec: specs/per-user-quotas-api-keys.md
 
-    ORBITRA_API_KEYS=user1:key1,user2:key2     required, no default anywhere
+    ORBITRA_API_KEYS=user1:<sha256 hex of key1>,user2:<sha256 hex of key2>
+                                               required, no default anywhere; keys are never stored in clear text
     ORBITRA_RATE_LIMIT_PER_MIN=10              requests per user per 60 s window
     ORBITRA_TOKEN_BUDGET_PER_DAY=50000         input + output tokens per user per UTC day
     PRICE_CHAT_IN_PER_1M / PRICE_CHAT_OUT_PER_1M   USD per 1M tokens, for GET /my-usage
 
-Every error message names the variable, the entry position and the problem. It NEVER contains a key
-value, nor the user part of an entry.
+Every error message names the variable, the entry position and the problem. It NEVER contains a hash or
+key value, nor the user part of an entry.
 """
 
 from __future__ import annotations
@@ -28,47 +29,46 @@ BUDGET_VAR = "ORBITRA_TOKEN_BUDGET_PER_DAY"
 PRICE_IN_VAR = "PRICE_CHAT_IN_PER_1M"
 PRICE_OUT_VAR = "PRICE_CHAT_OUT_PER_1M"
 
-MIN_KEY_LENGTH = 32
 _USER_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 
 
 def parse_api_keys(raw: str | None) -> dict[str, str]:
-    """'user1:key1,user2:key2' -> {user: key}. Raises ValueError with a key-free message."""
+    """'user1:<sha256 hex>,user2:<sha256 hex>' -> {user: sha256 hex}. Raises ValueError with a value-free message."""
     if raw is None or not raw.strip():
-        raise ValueError(f"{KEYS_VAR}: not set (expected 'user1:key1,user2:key2')")
-    keys: dict[str, str] = {}
-    first_entry_of_key: dict[str, int] = {}
+        raise ValueError(f"{KEYS_VAR}: not set (expected 'user1:<sha256 hex of key1>,user2:<sha256 hex of key2>')")
+    hashes: dict[str, str] = {}
+    first_entry_of_hash: dict[str, int] = {}
     first_entry_of_user: dict[str, int] = {}
     for position, item in enumerate(raw.split(","), start=1):
         item = item.strip()
         if not item:
             continue
-        user, sep, key = item.partition(":")  # split on the FIRST ':'; a key may contain ':'
-        # Entries are named by position only, NEVER by their user part: a key pasted in the wrong order
-        # (<key>:alice) passes the user-id pattern, since generated keys use the same characters.
+        user, sep, digest = item.partition(":")
+        # Entries are named by position only, NEVER by their user part: a hash pasted in the wrong order
+        # (<hash>:alice) passes the user-id pattern, since hex digits are valid user-id characters.
         where = f"{KEYS_VAR}: entry #{position}"
         if not sep:
-            raise ValueError(f"{where} has no ':' between user and key")
+            raise ValueError(f"{where} has no ':' between user and key hash")
         if not _USER_ID.fullmatch(user):
             raise ValueError(f"{where}: invalid user id (expected [A-Za-z0-9_-]{{1,64}})")
-        if not key:
-            raise ValueError(f"{where}: key is empty")
-        if len(key) < MIN_KEY_LENGTH:
-            raise ValueError(f"{where}: key is shorter than {MIN_KEY_LENGTH} characters")
-        if not key.isascii():
-            raise ValueError(f"{where}: key contains non-ASCII characters")
-        if any(c.isspace() for c in key):
-            raise ValueError(f"{where}: key contains whitespace")
+        if not digest:
+            raise ValueError(f"{where}: key hash is empty")
+        if not _SHA256_HEX.fullmatch(digest):
+            raise ValueError(
+                f"{where}: not a SHA-256 hex digest (expected 64 lowercase hex characters: "
+                "store sha256(key), never the key)"
+            )
         if user in first_entry_of_user:
             raise ValueError(f"{where}: same user as entry #{first_entry_of_user[user]}")
-        if key in first_entry_of_key:
-            raise ValueError(f"{where}: same key as entry #{first_entry_of_key[key]}")
-        keys[user] = key
+        if digest in first_entry_of_hash:
+            raise ValueError(f"{where}: same key hash as entry #{first_entry_of_hash[digest]}")
+        hashes[user] = digest
         first_entry_of_user[user] = position
-        first_entry_of_key[key] = position
-    if not keys:
-        raise ValueError(f"{KEYS_VAR}: no 'user:key' pair found")
-    return keys
+        first_entry_of_hash[digest] = position
+    if not hashes:
+        raise ValueError(f"{KEYS_VAR}: no 'user:<sha256 hex>' pair found")
+    return hashes
 
 
 def _int_env(env: Mapping[str, str], name: str, default: int) -> int:
@@ -99,7 +99,7 @@ def _price_env(env: Mapping[str, str], name: str) -> float:
 
 @dataclass(frozen=True)
 class QuotaSettings:
-    api_keys: dict[str, str] = field(repr=False)  # user -> key; never in a repr, log or response
+    api_keys: dict[str, str] = field(repr=False)  # user -> sha256 hex of the key; never in a repr, log or response
     rate_limit_per_min: int = 10
     token_budget_per_day: int = 50_000
     price_in: float = 0.0
