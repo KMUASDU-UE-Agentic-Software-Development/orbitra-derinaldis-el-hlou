@@ -1,0 +1,20 @@
+# Orbitra Ops Copilot — HTTP API only (memory retrieval, no Elasticsearch).
+# Separate from docker-compose.yml, which stays the fallback Elasticsearch.
+#
+#   ORBITRA_API_KEYS="alice:<sha256 hex>" docker compose -f compose.api.yml up -d --build
+#   curl http://127.0.0.1:8000/health
+#   docker compose -f compose.api.yml down
+#
+# ORBITRA_API_KEYS is required: compose refuses to start without it.
+# LLM settings (only needed by POST /ask) are read from .env if it exists; it is never copied into the image.
+services:
+  api:
+    build: .
+    image: orbitra-api
+    environment:
+      ORBITRA_API_KEYS: ${ORBITRA_API_KEYS:?set ORBITRA_API_KEYS to user:<sha256 hex of the key>, comma-separated}
+    env_file:
+      - path: .env
+        required: false
+    ports:
+      - "127.0.0.1:8000:8000"
