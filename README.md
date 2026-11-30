@@ -399,48 +399,57 @@ Settings fixed by the stack, for both the API and the indexer, so they always ag
 
 ### Deploy to Render (free tier)
 
-The API is live at **https://<your-name>.onrender.com**. It's built from the same `Dockerfile` and runs with
+The API is live at **https://orbitra-derinaldis-el-hlou.onrender.com**. It's built from the same `Dockerfile` and runs with
 in-memory retrieval (Elasticsearch doesn't fit a free instance). Spec: `specs/stack-compose-render-deploy.md`.
 
 **Calling it.** It's the same API as locally, at a different address. `/health` and `/docs` are public, while `/ask`
-and `/my-usage` need your key in `X-API-Key` (ask the maintainers for one; only its hash is stored on Render):
+and `/my-usage` need your key in `X-API-Key` (ask the maintainers for one; only its hash is stored on Render).
+**`POST /ask` doesn't work on Render yet**, because no LLM key is set there (see the limits below):
 
 ```bash
-RENDER_URL=https://<your-name>.onrender.com
+RENDER_URL=https://orbitra-derinaldis-el-hlou.onrender.com
 
 curl -s "$RENDER_URL/health"                       # {"status":"ok","version":"..."}
 # Interactive docs: open $RENDER_URL/docs in a browser.
 
+curl -s "$RENDER_URL/my-usage"                                 # 401: no key
+curl -s "$RENDER_URL/my-usage" -H "X-API-Key: $ORBITRA_KEY"    # 200: your requests, tokens and budget today
+
 curl -s -X POST "$RENDER_URL/ask" \
   -H "Content-Type: application/json" -H "X-API-Key: $ORBITRA_KEY" \
   -d '{"question": "What is the MTTR of the Payments API?"}'
-
-curl -s "$RENDER_URL/my-usage" -H "X-API-Key: $ORBITRA_KEY"
+# today: an error (expected 502 "Model provider error"), because no LLM key is set on Render
 ```
 
 The free instance sleeps after about 15 minutes without traffic. The first request after that takes about a minute
 while it wakes up; the next ones are fast.
 
-**How it deploys.** Render's Auto-Deploy watches the `main` branch: every push to `main` (in practice, every merged
-PR) rebuilds the image and replaces the running service. GitHub Actions doesn't deploy, and no GitHub secret is
-involved. If a build or its health check fails, Render keeps the previous version live, and the failure shows only in
-the Render dashboard (Events and Logs), not in GitHub. So check the dashboard after merging, and merge only PRs whose
-CI is green.
+**How it deploys.** Render's Auto-Deploy watches the `main` branch in "On Commit" mode: every push to `main` (in
+practice, every merged PR) rebuilds the image and replaces the running service. GitHub Actions doesn't deploy, and no
+GitHub secret is involved.
+- Render doesn't wait for CI: a commit on `main` goes live even if its GitHub Actions run fails. So merge only PRs
+  whose CI is green.
+- If a build or its health check fails, Render keeps the previous version live, and the failure shows only in the
+  Render dashboard (Events and Logs), not in GitHub. So check the dashboard after merging.
 
 **Setup (already done, kept for reference).** In the Render dashboard: New → Web Service → connect the GitHub repo.
 - Runtime **Docker**, Dockerfile `./Dockerfile`, build context `.`, instance type **Free**, branch `main`.
-- Health Check Path `/health`, Auto-Deploy **on** for `main`.
-- Environment variables, set in the dashboard only and never in a file:
+- Health Check Path `/health`, Auto-Deploy **On Commit** for `main`.
+- Environment variables, set in the dashboard only and never in a file. These five are the only ones set today:
   - `PORT=8000`, so Render routes traffic to the port the image listens on.
   - `RETRIEVAL_BACKEND=memory`.
   - `ORBITRA_API_KEYS` with the hashes (see [API keys and quotas](#api-keys-and-quotas)).
-  - `LLM_PROVIDER=groq` and `GROQ_API_KEY` (optionally `GROQ_MODEL`).
-  - Optionally `ORBITRA_RATE_LIMIT_PER_MIN` and `ORBITRA_TOKEN_BUDGET_PER_DAY`.
+  - `PRICE_CHAT_IN_PER_1M` and `PRICE_CHAT_OUT_PER_1M`, used for `cost_usd` in `/my-usage`.
+- The rate limit and daily token budget use their defaults (10 requests per minute, 50,000 tokens per day).
 
 **Limits on Render:**
-- **LLM:** Render can't reach the course proxy, which is only on the university network. So `/ask` on Render uses the
-  Groq fallback, a different model from local runs and evaluations. Without the Groq variables, `/ask` returns 500
-  while `/health` still returns 200.
+- **No LLM, so `POST /ask` fails.** No LLM key is set on Render, and Render can't reach the course proxy, which is
+  only on the university network. With no LLM settings, the app falls back to its default provider (`openai`) with a
+  placeholder key, the provider rejects it, and `/ask` returns an error (expected `502 Model provider error`).
+  Everything else works: `/health` (200), the key check (`401` without a valid key), `/my-usage` with a key (200), and
+  `/docs`.
+  *Next step:* add a cloud LLM key as a Render secret, for example `LLM_PROVIDER=groq` plus `GROQ_API_KEY` as a secret
+  environment variable in the dashboard. Its answers will come from a different model than local runs and evaluations.
 - **No Elasticsearch:** retrieval is the in-memory BM25 baseline.
 - **Quota counters reset** on every deploy, restart or sleep, because they live in memory and the free instance's
   disk is temporary.

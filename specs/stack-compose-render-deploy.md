@@ -1,7 +1,7 @@
 # Spec: Full-stack Compose (Elasticsearch + API) and Render deployment (Feature 9 addendum)
 
 > Written with `/spec` on 2026-11-30, as an addendum to `specs/containers-ci-cd.md` (required by the teacher).
-> Revised on 2026-11-30: no deploy job in CI. Render auto-deploys from `main` by itself (see §2 and Open questions).
+> Revised on 2026-11-30: no deploy job in CI. Render auto-deploys from `main` by itself, mode "On Commit" (see §2 and §6).
 > You own every line: if you cannot defend a line, delete it.
 
 ## 1. Goal
@@ -19,8 +19,9 @@ Render redeploys it automatically on every push to `main`.
   the repo; no CI job, deploy hook or GitHub secret is involved.
 - **New step in the existing `docker` CI job**: `docker compose -f compose.stack.yml --profile tools config -q` with
   dummy values, so a broken stack file turns CI red at zero cost (no container started).
-- On Render, `/ask` uses the **Groq fallback** (`LLM_PROVIDER=groq`, `GROQ_API_KEY`, `GROQ_MODEL` set in the dashboard),
-  because Render can't reach the course proxy.
+- On Render, **no LLM key is set**, so `POST /ask` returns an error while `/health`, auth (`401`) and `/my-usage`
+  work. Documented as a known limitation. Next step: add a cloud LLM key as a Render secret (the course proxy is
+  unreachable from Render).
 - README: a "Full stack with Elasticsearch" section (up, index, check, down) and a "Deploy to Render" section
   (the public URL, how to call it, the dashboard setup, auto-deploy, free-tier limits).
 - `AI_LOG.md` entries for this addendum (project convention).
@@ -58,8 +59,9 @@ Render redeploys it automatically on every push to `main`.
 | `EMBED_PROVIDER` | `settings.py`, `embeddings.make_embedder` (`none` → no embedder, no cache write) | `none` | unset |
 | `TELEMETRY` | `settings.py` (default `none`) | `none` | unset |
 | `ORBITRA_API_KEYS` | `quotas.QuotaSettings.from_env` (required at startup) | `${ORBITRA_API_KEYS:?…}` (api only) | dashboard (`user:<sha256 hex>`) |
-| `ORBITRA_RATE_LIMIT_PER_MIN`, `ORBITRA_TOKEN_BUDGET_PER_DAY`, `PRICE_CHAT_*` | `quotas.py` | optional, from `.env` | optional, dashboard |
-| `LLM_PROVIDER`, `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `OPENAI_MODEL`, `LLM_TIMEOUT_S`, `LLM_MAX_RETRIES` (or the Groq/Azure/Anthropic equivalents) | `config.py`, only on `POST /ask` | from `.env` via `env_file` (`required: false`) | dashboard: `LLM_PROVIDER=groq`, `GROQ_API_KEY`, `GROQ_MODEL` (optional, default `openai/gpt-oss-20b`), optional `LLM_TIMEOUT_S` / `LLM_MAX_RETRIES`. No `OPENAI_*` (the course proxy is unreachable from Render) |
+| `ORBITRA_RATE_LIMIT_PER_MIN`, `ORBITRA_TOKEN_BUDGET_PER_DAY` | `quotas.py` | optional, from `.env` | unset (defaults 10 / 50000) |
+| `PRICE_CHAT_IN_PER_1M`, `PRICE_CHAT_OUT_PER_1M` | `quotas.py` (`cost_usd` in `/my-usage`) | optional, from `.env` | set in the dashboard |
+| `LLM_PROVIDER`, `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `OPENAI_MODEL`, `LLM_TIMEOUT_S`, `LLM_MAX_RETRIES` (or the Groq/Azure/Anthropic equivalents) | `config.py`, only on `POST /ask` | from `.env` via `env_file` (`required: false`) | **none set** (known limitation). The app then uses its default provider `openai` with a placeholder key (`config.py:117`), so `/ask` fails. Next step: a cloud LLM key as a Render secret |
 | `ELASTIC_PASSWORD` | ES container only | `${ELASTIC_PASSWORD:?set ELASTIC_PASSWORD}` | n/a |
 | `PORT` | Render's router (not the app) | n/a | `8000` (matches the image's `CMD … --port 8000`) |
 
@@ -79,8 +81,8 @@ and `ORBITRA_TEAM` are interpolated from the shell or from `.env` (Compose reads
 | `docker compose -f compose.stack.yml down` (`-v` to also drop the index volume) | — | Stops the stack; the fallback ES and `compose.api.yml` are untouched (different project name) | — |
 | New step in the `docker` CI job, before `Build image` | env `ELASTIC_PASSWORD: ci-dummy`, `ORBITRA_API_KEYS: ci:<64 × "0">` (dummy, not secrets) | `docker compose -f compose.stack.yml --profile tools config -q` exits 0. `--profile tools` makes the `indexer` service part of the validated model, not just `elasticsearch` and `api` | Invalid YAML, an unknown key, a broken anchor or a missing required variable → non-zero exit, job red |
 | Workflow header comment | — | Still "zero model calls, zero tokens, no GitHub Secret"; mentions the stack-file check. Deployment is done by Render, outside the workflow | — |
-| Render web service (set up in the dashboard; live) | GitHub repo, branch `main` | Runtime **Docker**, Dockerfile `./Dockerfile`, context `.`, instance **Free**, Health Check Path `/health`, **Auto-Deploy on, branch `main`**. Env vars in the dashboard: `PORT=8000`, `RETRIEVAL_BACKEND=memory`, `ORBITRA_API_KEYS`, `LLM_PROVIDER=groq` + `GROQ_API_KEY` (+ optional `GROQ_MODEL`), optional quota vars. Public URL: `https://<your-name>.onrender.com` (placeholder: replace it with the real service URL) | A failed build or a failed health check keeps the previous version live; the failure is visible in the Render dashboard (Events / Logs), not in GitHub. Missing `ORBITRA_API_KEYS` → the new container exits and the deploy fails |
-| Public API on Render | — | `GET /health` (public) → `200 {"status":"ok","version":…}`. `GET /docs` (OpenAPI UI). `POST /ask` with `X-API-Key` and `{"question": "…"}`, and `GET /my-usage` with `X-API-Key`, exactly as locally | `401` missing/wrong key, `422` invalid body, `429` quota, `500` on `/ask` if the Groq vars are missing |
+| Render web service (set up in the dashboard; live) | GitHub repo, branch `main` | Runtime **Docker**, Dockerfile `./Dockerfile`, context `.`, instance **Free**, Health Check Path `/health`, **Auto-Deploy "On Commit", branch `main`**. Env vars in the dashboard, and only these: `PORT=8000`, `RETRIEVAL_BACKEND=memory`, `ORBITRA_API_KEYS`, `PRICE_CHAT_IN_PER_1M`, `PRICE_CHAT_OUT_PER_1M`. Public URL: `https://orbitra-derinaldis-el-hlou.onrender.com` | A failed build or a failed health check keeps the previous version live; the failure is visible in the Render dashboard (Events / Logs), not in GitHub. Missing `ORBITRA_API_KEYS` → the new container exits and the deploy fails |
+| Public API on Render | — | `GET /health` (public) → `200 {"status":"ok","version":…}`. `GET /docs` (OpenAPI UI). `POST /ask` with `X-API-Key` and `{"question": "…"}`, and `GET /my-usage` with `X-API-Key`, exactly as locally | `401` missing/wrong key, `422` invalid body, `429` quota. **`POST /ask` with a valid key currently fails** (no LLM key on Render): expected `502 {"detail":"Model provider error: …"}` from `api.py` (the provider rejects the placeholder key) |
 
 ## 5. Constraints
 - Everything goes through the agent: both the stack and Render run the existing `orbitra.agent.api:app`
@@ -97,8 +99,8 @@ and `ORBITRA_TEAM` are interpolated from the shell or from `.env` (Compose reads
   - Local stack shortcuts, documented as not production-grade: plain HTTP to ES and the `elastic` superuser.
     Both ports (8000, 9201) are bound to `127.0.0.1` only.
 - Cost: zero model calls and zero embedding tokens in the stack (`bm25` + `none`) and in CI. Render free tier
-  costs $0. The `config -q` CI step starts nothing. `/ask` on Render spends tokens from the Groq key set in the
-  dashboard, with the existing per-user quotas.
+  costs $0. The `config -q` CI step starts nothing. `/ask` on Render spends no tokens today (no LLM key). Once a key
+  is added, the existing per-user quotas cap its spend.
 
 ## 6. Edge cases
 - **ES not indexed yet:** `api` is healthy (`/health` doesn't check ES), but `rag_search` raises an
@@ -115,19 +117,22 @@ and `ORBITRA_TEAM` are interpolated from the shell or from `.env` (Compose reads
   (9201) can coexist.
 - **Not enough RAM for ES (≈2 GB):** ES is killed or never becomes healthy, and `up` fails with a dependency error;
   the README states the requirement.
-- **Auto-deploy is not gated by CI (unless configured):** with Auto-Deploy "On Commit", Render deploys every push to
-  `main`, even if the GitHub Actions run on that commit fails. Mitigations: merge to `main` only through PRs whose CI
-  is green, and use Render's "After CI Checks Pass" auto-deploy mode if the dashboard offers it (see Open questions).
+- **Auto-deploy is not gated by CI:** Auto-Deploy is set to "On Commit", so Render deploys every push to `main`, even if
+  the GitHub Actions run on that commit fails. Mitigation in place: merge to `main` only through PRs whose CI is green.
+  Possible hardening, not done: switch to Render's "After CI Checks Pass" mode.
 - **Failed deploy:** Render keeps the previous version live, and nothing in GitHub turns red. Check the Render
   dashboard after merging.
 - **Render free tier:** the instance sleeps after ~15 min idle, so the first request can take ~1 min. The
   filesystem is ephemeral and quotas live in memory (`quotas.py`), so counters reset on every deploy, restart or
   spin-down. 512 MB RAM: memory mode never imports `orbitra.search` / fastembed.
-- **Known limitation, LLM on Render:** Render can't reach the course proxy (`OPENAI_BASE_URL=http://erebe-vm29.i3s.unice.fr/v1`,
-  university network). On Render, `/ask` works only through the Groq fallback (`LLM_PROVIDER=groq` + `GROQ_API_KEY` in
-  the dashboard), so its answers come from a different model than local runs and evals (`azure_ai/gpt-5.4`). If the
-  Groq vars aren't set, `/ask` returns 500 (existing behaviour: LLM config is read per request), while `/health` is
-  unaffected. Documented in the README's Render section.
+- **Known limitation, no LLM on Render:** no LLM key is set on Render, and Render can't reach the course proxy
+  (`OPENAI_BASE_URL=http://erebe-vm29.i3s.unice.fr/v1`, university network). With no LLM variables, `config.py` falls
+  back to provider `openai` with a placeholder key, the provider rejects it, and `POST /ask` with a valid key returns
+  `502 Model provider error` (mapping in `api.py`; derived from the code, to confirm with one call). Still working:
+  `GET /health` (200), auth (`401` without a key or with a wrong one), `GET /my-usage` with a valid key (200), `/docs`.
+  **Next step:** add a cloud LLM key as a Render secret (e.g. `LLM_PROVIDER=groq` + `GROQ_API_KEY` as a secret env
+  var in the dashboard). Its answers will come from a different model than local runs and evals (`azure_ai/gpt-5.4`).
+  Documented in the README's Render section.
 - **Public exposure:** the Render URL is on the internet. `/health` and `/docs` are public by design; `/ask` and
   `/my-usage` need a key, and quotas cap each key's spend.
 
@@ -152,15 +157,18 @@ and `ORBITRA_TEAM` are interpolated from the shell or from `.env` (Compose reads
 - [ ] `.github/workflows/ci.yml` has no `deploy` job and no `secrets.` reference: `grep -nE "deploy:|secrets\." .github/workflows/ci.yml` prints nothing.
 - [ ] On a branch push, the Actions run shows `checks` and `docker` green, including the `compose.stack.yml config -q` step.
 - [ ] Breaking `compose.stack.yml` on a branch (e.g. a misspelled anchor reference) makes the `docker` job fail at the `config -q` step (optional manual check, reverted afterwards).
-- [ ] `curl -s https://<your-name>.onrender.com/health` returns `200 {"status":"ok",…}` (done on 2026-11-30, per the developer).
+- [x] `curl -s https://orbitra-derinaldis-el-hlou.onrender.com/health` returns `200 {"status":"ok","version":"1.2"}` (checked on 2026-11-30).
+- [ ] On Render: `curl -s -o /dev/null -w '%{http_code}' https://orbitra-derinaldis-el-hlou.onrender.com/my-usage` returns `401` (checked on 2026-11-30), and with `-H "X-API-Key: $ORBITRA_KEY"` it returns `200` (to check with a real key).
+- [ ] On Render: `POST /ask` with a valid key returns the documented error (expected `502`), which confirms the known limitation. Zero tokens.
 - [ ] After the PR is merged to `main`, the Render dashboard shows a new deploy for the merge commit, started automatically (no manual action), and `/health` is 200 again afterwards.
 
 ## Open questions
-- Which Render Auto-Deploy mode is set: "On Commit" or "After CI Checks Pass"? The second one waits for the GitHub
-  checks on the commit and keeps a red build from going live. Recommended if the dashboard offers it.
+None.
 
 Resolved on 2026-11-30:
-- Course proxy from Render: unreachable. `/ask` on Render uses the Groq fallback (see Edge cases, known limitation).
+- Render Auto-Deploy mode: "On Commit". Every push to `main` deploys, whatever the CI result (see Edge cases).
+- Course proxy from Render: unreachable, and no other LLM key is set on Render, so `/ask` fails there (see Edge
+  cases, known limitation; next step: a cloud LLM key as a Render secret).
 - Stack file check in CI: yes, `config -q` step in the `docker` job.
 - Deployment trigger: Render Auto-Deploy from `main`, no CI deploy job (replaces the deploy hook + GitHub
   Environment `production` decided earlier the same day).
@@ -171,8 +179,9 @@ Resolved on 2026-11-30:
   want `ELASTIC_PASSWORD=` listed in `.env.example`, add it to scope.
 - The official ES 9.x image ships `curl` (verified: the stack healthcheck passed).
 - `ingest()` supports `embedder=None` (verified: `indexing.py:118`, and the indexer run printed `0 embedding tokens billed`).
-- The Render service is already configured as in §4.2 (Docker runtime from `./Dockerfile`, `PORT=8000`, env vars in
-  the dashboard, Auto-Deploy from `main`); the developer reports it live with `/health` = 200.
+- The Render service is already configured as in §4.2 (Docker runtime from `./Dockerfile`, Auto-Deploy from `main`,
+  env vars `PORT`, `RETRIEVAL_BACKEND=memory`, `ORBITRA_API_KEYS`, `PRICE_CHAT_IN_PER_1M`, `PRICE_CHAT_OUT_PER_1M`
+  only); the developer reports it live with `/health` = 200.
 - The teacher accepts Render Auto-Deploy in place of the CI deploy job of the original addendum (developer's decision, 2026-11-30).
 - This addendum supersedes two "out of scope" lines of `specs/containers-ci-cd.md`: "Deployment (… cloud deploy)"
   and the absence of an Elasticsearch stack. The rest of that spec still holds.
