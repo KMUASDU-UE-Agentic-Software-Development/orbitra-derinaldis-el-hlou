@@ -1,0 +1,35 @@
+# Orbitra Ops Copilot — full local stack (spec: specs/stack-compose-render-deploy.md).
+# Separate from docker-compose.yml (fallback Elasticsearch only) and compose.api.yml (API alone, memory mode).
+#
+#   ELASTIC_PASSWORD=choose-one docker compose -f compose.stack.yml up -d --wait elasticsearch
+#   curl -u elastic:<same> http://127.0.0.1:9201/_cluster/health
+#   docker compose -f compose.stack.yml down        # -v also deletes the index volume
+#
+# Own project name: never reuses the fallback's container or volume, and ES is on 9201, so both can run at once.
+# LOCAL ONLY, not production-grade: plain HTTP and the elastic superuser (bound to 127.0.0.1).
+name: orbitra-stack
+
+services:
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:${ES_VERSION:-9.5.3}
+    environment:
+      - discovery.type=single-node
+      - xpack.license.self_generated.type=basic
+      - xpack.security.enabled=true
+      - xpack.security.http.ssl.enabled=false
+      - ELASTIC_PASSWORD=${ELASTIC_PASSWORD:?set ELASTIC_PASSWORD}
+      - ES_JAVA_OPTS=-Xms1g -Xmx1g
+    ports:
+      - "127.0.0.1:9201:9200"
+    volumes:
+      - esdata:/usr/share/elasticsearch/data
+    # Healthy = the cluster answers with status yellow or green, with the real credentials ($$: expanded in the container).
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS -u elastic:$$ELASTIC_PASSWORD 'http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=5s' >/dev/null"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+      start_period: 60s
+
+volumes:
+  esdata:
