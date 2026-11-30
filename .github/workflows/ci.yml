@@ -1,4 +1,6 @@
 # Feature 9 (specs/containers-ci-cd.md): lint, tests, offline retrieval-eval gate, Docker smoke.
+# Addendum (specs/stack-compose-render-deploy.md): compose.stack.yml config check. No deploy job: Render
+# auto-deploys from main by itself.
 # Zero model calls, zero tokens, no GitHub Secret: nothing here talks to an LLM, embeddings or Elasticsearch.
 name: CI
 
@@ -42,6 +44,15 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+
+      - name: Validate compose.stack.yml (config only, nothing started)
+        # Dummy values: the check only needs the required variables to be set. They protect nothing.
+        # --profile tools: without it, Compose skips the project checks on the indexer (e.g. a depends_on
+        # on an undefined service passes). Schema errors fail either way.
+        env:
+          ELASTIC_PASSWORD: ci-dummy
+          ORBITRA_API_KEYS: "ci:0000000000000000000000000000000000000000000000000000000000000000"
+        run: docker compose -f compose.stack.yml --profile tools config -q
 
       - name: Build image
         run: docker build -t orbitra-api .
