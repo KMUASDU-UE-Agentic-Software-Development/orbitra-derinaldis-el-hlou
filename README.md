@@ -299,6 +299,7 @@ sessions/        exported Claude Code sessions (session 5 evidence)
 
 The image runs the HTTP API (`uvicorn orbitra.agent.api:app`, port 8000) as a non-root user, with in-memory
 retrieval and no Elasticsearch. Use `compose.api.yml`; `docker-compose.yml` is only the fallback Elasticsearch.
+For the API **with** Elasticsearch, see [Full stack with Elasticsearch](#full-stack-with-elasticsearch-composestackyml).
 
 **1. Set `ORBITRA_API_KEYS`** to `user:<sha256 hex of the key>` (generate the pair as in
 [API keys and quotas](#api-keys-and-quotas)). Put it in your shell or your git-ignored `.env`, never in a tracked file:
@@ -323,6 +324,78 @@ at run time (`POST /ask` needs the LLM settings, `/health` does not).
 ```bash
 curl -s http://127.0.0.1:8000/health      # {"status":"ok","version":"..."}
 ```
+
+### Full stack with Elasticsearch (`compose.stack.yml`)
+
+One command starts Elasticsearch and the API, with the API searching Elasticsearch
+(`RETRIEVAL_BACKEND=elasticsearch`). The API waits until Elasticsearch is healthy. A one-shot `indexer` service
+loads `docs/` into it. Spec: `specs/stack-compose-render-deploy.md`.
+
+**Local only, not production-grade:** plain HTTP to Elasticsearch and the `elastic` superuser. Both ports are bound
+to `127.0.0.1`.
+
+Prerequisites and ports:
+- Docker and about 2 GB of free RAM (Elasticsearch runs with a 1 GB heap). If it lacks memory, Elasticsearch never
+  becomes healthy and `up` fails with `dependency failed to start`.
+- `127.0.0.1:8000` is the API, the same port as `compose.api.yml`: run one or the other. If something else holds port
+  8000, `up` fails.
+- `127.0.0.1:9201` is the stack's Elasticsearch. The fallback `docker-compose.yml` uses 9200, so both can run at once.
+- The stack has its own project name (`orbitra-stack`), container names and volume (`orbitra-stack_esdata`), so it
+  never touches the fallback Elasticsearch.
+
+**1. Set two variables**, in your shell or your git-ignored `.env` (never in a tracked file):
+
+```bash
+export ELASTIC_PASSWORD="choose-one"                          # the stack's Elasticsearch password
+export ORBITRA_API_KEYS="alice:<sha256 hex of alice's key>"   # as for compose.api.yml
+```
+
+Compose refuses to start, with an explicit message, if either one is missing.
+
+**2. Start the stack:**
+
+```bash
+docker compose -f compose.stack.yml up -d --build
+```
+
+Compose shows `elasticsearch Waiting → Healthy`, and only then `api Started`. The first start takes 1–2 minutes.
+
+**3. Index `docs/`** (once after the first start, then after every change to `docs/`):
+
+```bash
+docker compose -f compose.stack.yml run --rm indexer
+# ... Done: 76 chunks in orbitra-dev-chunks-none-v1, 0 embedding tokens billed
+```
+
+- `docs/` is copied into the image, so after editing it, rebuild first: `docker compose -f compose.stack.yml up -d --build`.
+- Each run builds a new version (`-v2`, `-v3`, …) and moves the alias `orbitra-<team>-chunks-none` to it in one
+  atomic call. The API keeps answering during the run, and only the last 2 versions are kept.
+- The indexer never starts on a plain `up` (it's in the `tools` profile) and is removed when it finishes.
+- Until you index, `/health` returns 200 but `rag_search` fails with an index-not-found error, because `/health`
+  doesn't check Elasticsearch.
+
+**4. Check it** (no model call, zero tokens):
+
+```bash
+curl -s http://127.0.0.1:8000/health                                                     # {"status":"ok",...}
+curl -s -u "elastic:$ELASTIC_PASSWORD" http://127.0.0.1:9201/_cat/aliases/orbitra-dev-chunks-none   # one index
+docker compose -f compose.stack.yml exec api python -c "from orbitra.agent.rag_index import retrieve; print([h['source'] for h in retrieve('deployment freeze', 3)])"
+```
+
+**5. Stop it:**
+
+```bash
+docker compose -f compose.stack.yml down       # keeps the index
+docker compose -f compose.stack.yml down -v    # also deletes the index volume
+```
+
+Settings fixed by the stack, for both the API and the indexer, so they always agree on the cluster and the alias:
+- `ES_URL=http://elasticsearch:9200`, user `elastic` with `ELASTIC_PASSWORD`.
+- `SEARCH_MODE=bm25` and `EMBED_PROVIDER=none`: no embeddings, no reranker, no model download, zero tokens. The
+  alias is therefore `orbitra-<team>-chunks-none`, with `ORBITRA_TEAM` defaulting to `dev`.
+- These values win over the same keys in `.env`, so a lab-cluster `ES_URL` or `ES_API_KEY` in your `.env` is ignored
+  by the stack. `ES_API_KEY` is forced empty because the client prefers it over the password.
+- `POST /ask` still needs the LLM settings, read from `.env` if it exists.
 
 ### CI (`.github/workflows/ci.yml`)
 
