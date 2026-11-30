@@ -242,8 +242,6 @@ Known limits:
 - A run that crosses UTC midnight is counted on the first day, and its tokens on the second.
 - Only SHA-256 hashes of the keys are stored. There are no endpoints to rotate keys or view other users.
 
-## Running with Docker / CI
-
 ## Known limits and next steps
 
 The quota limits are listed in [API keys and quotas](#api-keys-and-quotas). The others:

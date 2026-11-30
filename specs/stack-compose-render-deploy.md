@@ -153,7 +153,7 @@ and `ORBITRA_TEAM` are interpolated from the shell or from `.env` (Compose reads
 - [ ] `curl -s -u elastic:$ELASTIC_PASSWORD http://127.0.0.1:9201/_cat/aliases/orbitra-dev-chunks-none` lists one index.
 - [ ] Zero-token check that the API process really uses ES: `docker compose -f compose.stack.yml exec api python -c "import os; from orbitra.agent.rag_index import retrieve; print(os.environ['RETRIEVAL_BACKEND'], [h['source'] for h in retrieve('deployment freeze', 3)])"` prints `elasticsearch` and a non-empty list of `docs/` sources.
 - [ ] Plain `docker compose up -d` (fallback) still starts only `elasticsearch` on 9200, and `docker compose -f compose.api.yml up -d --build` + `/health` = 200 still work (files unchanged).
-- [ ] `git grep -nE "OPENAI_API_KEY=.+|GROQ_API_KEY=.+|ELASTIC_PASSWORD=[^$ \"]" -- . ':!specs' ':!.env.example'` finds no secret; `git ls-files .env` is empty.
+- [x] `git grep -nP 'OPENAI_API_KEY=.+|GROQ_API_KEY=.+|ELASTIC_PASSWORD=(?!choose-one\b)[^$ "]' -- . ':!specs' ':!.env.example'` finds nothing (exit 1); `git ls-files .env` is empty. `choose-one` is the documented placeholder in the usage comments of `compose.stack.yml` and `docker-compose.yml`, so it is excluded; any other literal value still matches (checked on 2026-11-30).
 - [ ] `.github/workflows/ci.yml` has no `deploy` job and no `secrets.` reference: `grep -nE "deploy:|secrets\." .github/workflows/ci.yml` prints nothing.
 - [ ] On a branch push, the Actions run shows `checks` and `docker` green, including the `compose.stack.yml config -q` step.
 - [ ] Breaking `compose.stack.yml` on a branch (e.g. a misspelled anchor reference) makes the `docker` job fail at the `config -q` step (optional manual check, reverted afterwards).
