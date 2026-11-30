@@ -65,5 +65,23 @@ services:
       elasticsearch:
         condition: service_healthy
 
+  # One-shot: index docs/ (baked into the image) into Elasticsearch, then exit. Never started by `up` (profile tools).
+  #   docker compose -f compose.stack.yml run --rm indexer
+  # Each run builds a new version orbitra-<team>-chunks-none-vN and moves the alias to it atomically.
+  # After editing docs/, rebuild first: up -d --build.
+  indexer:
+    build: .
+    image: orbitra-api   # same image as api, so `run` also works before the first `up`
+    profiles: [tools]
+    command: ["python", "-m", "orbitra.search.ingest"]
+    environment:
+      <<: *es-env
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+    restart: "no"
+    healthcheck:
+      disable: true      # the image HEALTHCHECK probes :8000, which the indexer never opens
+
 volumes:
   esdata:
