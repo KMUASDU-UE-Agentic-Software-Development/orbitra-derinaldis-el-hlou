@@ -294,3 +294,64 @@ specs/           feature specs (session 5)
 sessions/        exported Claude Code sessions (session 5 evidence)
 .claude/         Claude Code project settings and skills
 ```
+
+## Running with Docker
+
+The image runs the HTTP API (`uvicorn orbitra.agent.api:app`, port 8000) as a non-root user, with in-memory
+retrieval and no Elasticsearch. Use `compose.api.yml`; `docker-compose.yml` is only the fallback Elasticsearch.
+
+**1. Set `ORBITRA_API_KEYS`** to `user:<sha256 hex of the key>` (generate the pair as in
+[API keys and quotas](#api-keys-and-quotas)). Put it in your shell or your git-ignored `.env`, never in a tracked file:
+
+```bash
+export ORBITRA_API_KEYS="alice:<sha256 hex of alice's key>"
+```
+
+Without it, compose refuses to start with an explicit message.
+
+**2. Build and start:**
+
+```bash
+docker compose -f compose.api.yml up --build     # -d for background; `down` to stop
+```
+
+The port is bound to `127.0.0.1:8000` only. `.env` is never copied into the image; if it exists, compose passes it
+at run time (`POST /ask` needs the LLM settings, `/health` does not).
+
+**3. Check it:**
+
+```bash
+curl -s http://127.0.0.1:8000/health      # {"status":"ok","version":"..."}
+```
+
+### CI (`.github/workflows/ci.yml`)
+
+Runs on every push to any branch, with read-only repository access and no GitHub secret. It makes no model,
+embedding or Elasticsearch call.
+
+- `checks`: `pip install -r requirements-dev.txt` → `ruff check .` → `pytest` → `python -m ci.eval_gate`.
+- `docker` (only if `checks` passed): build the image, start it with a throwaway key generated in the job, wait up to
+  60 s for `GET /health` = 200, print the container logs on failure.
+
+### Eval gate and baseline
+
+`python -m ci.eval_gate` runs the retrieval evaluation offline in memory mode (BM25 over `docs/`) and compares it
+with `eval/baseline/retrieval_memory.json`. It checks `hit@1`, `recall@5`, `mrr@10` and `recall@5` per category,
+with a tolerance of `0.01`. Latency is not gated.
+
+- Exit `0`: no metric dropped below the baseline minus the tolerance. A better score passes but does not raise the
+  baseline.
+- Exit `1`: at least one metric dropped (marked `REGRESSION`).
+- Exit `2`: the baseline is missing or invalid, a gated metric is missing, or the question set changed. The baseline
+  stores a SHA-256 of `eval/retrieval_questions.json`, with line endings normalised so Windows and Linux agree.
+
+### Updating the baseline on purpose
+
+When the questions change, or a better or accepted lower score should become the new reference:
+
+```bash
+python -m ci.eval_gate --update-baseline   # rewrites the baseline and prints it
+python -m ci.eval_gate                     # must exit 0
+```
+
+Commit the baseline in the same change that caused it. Its diff is the review point, so explain any lowered number.
