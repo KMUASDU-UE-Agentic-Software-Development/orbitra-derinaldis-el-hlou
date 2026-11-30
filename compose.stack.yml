@@ -1,13 +1,30 @@
 # Orbitra Ops Copilot — full local stack (spec: specs/stack-compose-render-deploy.md).
 # Separate from docker-compose.yml (fallback Elasticsearch only) and compose.api.yml (API alone, memory mode).
 #
-#   ELASTIC_PASSWORD=choose-one docker compose -f compose.stack.yml up -d --wait elasticsearch
+#   ELASTIC_PASSWORD=choose-one ORBITRA_API_KEYS="alice:<sha256 hex>" docker compose -f compose.stack.yml up -d --build
+#   curl http://127.0.0.1:8000/health                # the api starts only once Elasticsearch is healthy
 #   curl -u elastic:<same> http://127.0.0.1:9201/_cluster/health
 #   docker compose -f compose.stack.yml down        # -v also deletes the index volume
 #
+# Both variables can also live in .env (Compose reads it for ${...}; it is gitignored and never copied into the image).
 # Own project name: never reuses the fallback's container or volume, and ES is on 9201, so both can run at once.
+# The api uses 127.0.0.1:8000 like compose.api.yml: run one or the other.
 # LOCAL ONLY, not production-grade: plain HTTP and the elastic superuser (bound to 127.0.0.1).
 name: orbitra-stack
+
+# Retrieval settings shared by every service that talks to Elasticsearch (api, and the indexer later),
+# so they always agree on the cluster and on the alias orbitra-<team>-chunks-none.
+# Set under `environment:`, they override the same keys from .env (e.g. a lab-cluster ES_URL).
+x-es-env: &es-env
+  ES_URL: http://elasticsearch:9200
+  ES_USERNAME: elastic
+  ES_PASSWORD: ${ELASTIC_PASSWORD:?set ELASTIC_PASSWORD}
+  ES_API_KEY: ""     # forced empty: es_client.make_es prefers an API key over basic auth
+  ES_CA_CERTS: ""    # plain HTTP, local only
+  ORBITRA_TEAM: ${ORBITRA_TEAM:-dev}
+  SEARCH_MODE: bm25  # zero tokens, no model download
+  EMBED_PROVIDER: none
+  TELEMETRY: none
 
 services:
   elasticsearch:
@@ -30,6 +47,23 @@ services:
       timeout: 10s
       retries: 30
       start_period: 60s
+
+  api:
+    build: .
+    image: orbitra-api
+    # LLM settings (only needed by POST /ask) come from .env if it exists; `environment:` below wins over it.
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      <<: *es-env
+      RETRIEVAL_BACKEND: elasticsearch
+      ORBITRA_API_KEYS: ${ORBITRA_API_KEYS:?set ORBITRA_API_KEYS to user:<sha256 hex of the key>, comma-separated}
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
 
 volumes:
   esdata:
