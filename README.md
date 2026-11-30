@@ -397,6 +397,54 @@ Settings fixed by the stack, for both the API and the indexer, so they always ag
   by the stack. `ES_API_KEY` is forced empty because the client prefers it over the password.
 - `POST /ask` still needs the LLM settings, read from `.env` if it exists.
 
+### Deploy to Render (free tier)
+
+The API is live at **https://<your-name>.onrender.com**. It's built from the same `Dockerfile` and runs with
+in-memory retrieval (Elasticsearch doesn't fit a free instance). Spec: `specs/stack-compose-render-deploy.md`.
+
+**Calling it.** It's the same API as locally, at a different address. `/health` and `/docs` are public, while `/ask`
+and `/my-usage` need your key in `X-API-Key` (ask the maintainers for one; only its hash is stored on Render):
+
+```bash
+RENDER_URL=https://<your-name>.onrender.com
+
+curl -s "$RENDER_URL/health"                       # {"status":"ok","version":"..."}
+# Interactive docs: open $RENDER_URL/docs in a browser.
+
+curl -s -X POST "$RENDER_URL/ask" \
+  -H "Content-Type: application/json" -H "X-API-Key: $ORBITRA_KEY" \
+  -d '{"question": "What is the MTTR of the Payments API?"}'
+
+curl -s "$RENDER_URL/my-usage" -H "X-API-Key: $ORBITRA_KEY"
+```
+
+The free instance sleeps after about 15 minutes without traffic. The first request after that takes about a minute
+while it wakes up; the next ones are fast.
+
+**How it deploys.** Render's Auto-Deploy watches the `main` branch: every push to `main` (in practice, every merged
+PR) rebuilds the image and replaces the running service. GitHub Actions doesn't deploy, and no GitHub secret is
+involved. If a build or its health check fails, Render keeps the previous version live, and the failure shows only in
+the Render dashboard (Events and Logs), not in GitHub. So check the dashboard after merging, and merge only PRs whose
+CI is green.
+
+**Setup (already done, kept for reference).** In the Render dashboard: New → Web Service → connect the GitHub repo.
+- Runtime **Docker**, Dockerfile `./Dockerfile`, build context `.`, instance type **Free**, branch `main`.
+- Health Check Path `/health`, Auto-Deploy **on** for `main`.
+- Environment variables, set in the dashboard only and never in a file:
+  - `PORT=8000`, so Render routes traffic to the port the image listens on.
+  - `RETRIEVAL_BACKEND=memory`.
+  - `ORBITRA_API_KEYS` with the hashes (see [API keys and quotas](#api-keys-and-quotas)).
+  - `LLM_PROVIDER=groq` and `GROQ_API_KEY` (optionally `GROQ_MODEL`).
+  - Optionally `ORBITRA_RATE_LIMIT_PER_MIN` and `ORBITRA_TOKEN_BUDGET_PER_DAY`.
+
+**Limits on Render:**
+- **LLM:** Render can't reach the course proxy, which is only on the university network. So `/ask` on Render uses the
+  Groq fallback, a different model from local runs and evaluations. Without the Groq variables, `/ask` returns 500
+  while `/health` still returns 200.
+- **No Elasticsearch:** retrieval is the in-memory BM25 baseline.
+- **Quota counters reset** on every deploy, restart or sleep, because they live in memory and the free instance's
+  disk is temporary.
+
 ### CI (`.github/workflows/ci.yml`)
 
 Runs on every push to any branch, with read-only repository access and no GitHub secret. It makes no model,
